@@ -1,0 +1,104 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package main
+
+import (
+	"expect"
+	"os"
+	"testing"
+)
+
+// Each option that says what is printed gives its report, and the first
+// of them in the list wins.
+func TestReportOf() {
+	expect.True(reportOf(ref options{}) == foundLines)
+	expect.True(reportOf(ref options{Files: true, Count: true}) == namesAll)
+	expect.True(reportOf(ref options{Quiet: true, JSON: true}) == nothing)
+	expect.True(reportOf(ref options{JSON: true}) == events)
+	expect.True(reportOf(ref options{FilesWithMatches: true}) == namesWith)
+	expect.True(reportOf(ref options{FilesWithoutMatch: true}) == namesWithout)
+	expect.True(reportOf(ref options{Count: true}) == lineCount)
+	expect.True(reportOf(ref options{Count: true, OnlyMatching: true}) == matchCount)
+	expect.True(reportOf(ref options{CountMatches: true, InvertMatch: true}) == lineCount)
+	expect.True(reportOf(ref options{Count: true, OnlyMatching: true, InvertMatch: true}) == lineCount)
+}
+
+// Where no person reads, lines have no number and no heading unless they
+// are asked for, and --context gives both sides what is not given.
+func TestLayoutOf() {
+	dir := testing.TempDir()
+	file := os.Create(ref dir.Join("printed")).Expect("a file")
+	plain := layoutOf(ref options{}, ref file, true, false).Expect("a layout")
+	expect.False(plain.numbers || plain.heading || plain.colors)
+	expect.True(plain.names)
+	expect.Equal(ref plain.mostLines, ref noLimit)
+	asked := layoutOf(ref options{Column: true, Context: Some(2), AfterContext: Some(1), NoFilename: true, Color: Always}, ref file, true, false).Expect("a layout")
+	expect.True(asked.numbers && asked.colors)
+	expect.False(asked.names)
+	expect.Equal(ref asked.before, ref 2)
+	expect.Equal(ref asked.after, ref 1)
+}
+
+// A count below 0 is refused with the name of its flag.
+func TestCountOf() {
+	expect.Contains(ref expect.IsErr(countOf(Some(-1), "--x", 3)), "--x")
+	expect.Equal(ref countOf(None, "--x", 3).Expect("a count"), ref 3)
+	expect.Equal(ref countOf(Some(0), "--x", 3).Expect("a count"), ref 0)
+}
+
+// Each time --unrestricted is given more is searched.
+func TestUnrestricted() {
+	dir := testing.TempDir()
+	file := os.Create(ref dir.Join("printed")).Expect("a file")
+	for given := 0; given < 4; given++ {
+		planned, _, _ := planOf(ref options{Ignore: true, Unrestricted: given, Operands: []string{"a", "."}}, ref file).Expect("a plan")
+		expect.Equal(ref planned.walker.ignores, ref (given < 1))
+		expect.Equal(ref planned.walker.hidden, ref (given > 1))
+		expect.Equal(ref planned.binary, ref (given > 2))
+	}
+}
+
+// Only a file searched alone may be written in parts as it is searched,
+// and standard input is read once however often it is given.
+func TestPlanOfPaths() {
+	dir := planter()
+	file := os.Create(ref dir.Join("printed")).Expect("a file")
+	path := dir.Join("z.txt")
+	cases := [][]string{{path.Clone()}, {"-"}, {path.Clone(), path.Clone()}, {dir.Join("r")}, {"-", path.Clone(), "-"}}
+	alone := []bool{true, true, false, false, false}
+	pieces := []int{1, 1, 2, 1, 2}
+	for i := 0; i < len(cases); i++ {
+		operands := []string{"needle"}
+		operands.Extend(ref cases[i])
+		planned, first, _ := planOf(ref options{Operands: operands}, ref file).Expect("a plan")
+		expect.Equal(ref planned.alone, ref alone[i])
+		expect.Len(ref first, pieces[i])
+	}
+}
+
+// A glob that is none is refused with the command line, whatever the
+// paths are.
+func TestPlanOfGlobs() {
+	dir := planter()
+	file := os.Create(ref dir.Join("printed")).Expect("a file")
+	expect.True(planOf(ref options{Glob: []string{"[a"}, Operands: []string{"needle", dir.Join("z.txt")}}, ref file).IsErr())
+}
+
+// The tasks are those asked for, no more than the most, and the default
+// for 0.
+func TestTasksOf() {
+	expect.Equal(ref tasksOf(ref options{Threads: Some(3)}).Expect("a count"), ref 3)
+	expect.Equal(ref tasksOf(ref options{Threads: Some(1 << 40)}).Expect("a count"), ref mostTasks)
+	expect.Equal(ref tasksOf(ref options{Threads: Some(0)}).Expect("a count"), ref defaultTasks(os.Cores()))
+	expect.True(tasksOf(ref options{Threads: Some(-3)}).IsErr())
+}
+
+// A file, a pipe and a socket are read as input, a terminal is not.
+func TestIsInput() {
+	expect.True(isInput(os.FileMode(0o644)))
+	expect.True(isInput(os.ModeNamedPipe))
+	expect.True(isInput(os.ModeSocket))
+	expect.False(isInput(os.ModeDevice | os.ModeCharDevice))
+}

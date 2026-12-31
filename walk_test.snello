@@ -1,0 +1,175 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package main
+
+import (
+	"expect"
+	"os"
+	"testing"
+)
+
+// planter returns a directory with files that rules leave out, hidden
+// ones and links.
+func planter() testing.Dir {
+	dir := testing.TempDir()
+	for _, path := range []string{"r/a.go", "r/b.txt", "r/c/d.go", "r/c/e/f.go", "r/.hidden/g.go", "r/.h.go", "r/.k.txt", "r/out/x.go", "z.txt"} {
+		plant(ref dir, ref path, "needle\n")
+	}
+
+	plant(ref dir, "r/.ignore", "out/\n!.h.go\n")
+	return dir
+}
+
+// walkerWith returns a walker that leaves out what a search does when it
+// is told nothing.
+func walkerWith() walker {
+	return walker{
+		reader: ignoreReader{personal: ""},
+		types: newFileTypes(ref []string{}, ref []string{}).Expect("no types"),
+		ignores: true,
+		hidden: false,
+		follow: false,
+		choosing: false,
+		maxDepth: noLimit,
+		ordered: true,
+	}
+}
+
+// walked returns the files a walk of a directory finds, without the
+// directory's path, each followed by a space, and what went wrong.
+func walked(walking ref walker, root ref string, globs ref []string) (string, []string) {
+	pending := []piece{walking.begin(root, shownPrefix(root), globs).Expect("a directory")}
+	failures := []string{}
+	names := ""
+	for {
+		match pending.Pop() ?? break {
+			directory(here) => {
+				found := []piece{}
+				walking.walk(ref here, mut found, mut failures)
+				for {
+					pending.Push(found.Pop() ?? break)
+				}
+			},
+			files(paths) => {
+				for i := 0; i < len(paths); i++ {
+					names += paths[i][len(root)+1:] + " "
+				}
+			},
+			_ => {},
+		}
+	}
+
+	return (names, failures)
+}
+
+// Each option of a walk finds what it says, in the order of the names.
+func TestWalk() {
+	dir := planter()
+	root := dir.Join("r")
+	none := []string{}
+	walks := []walker{walkerWith(), walkerWith(), walkerWith(), walkerWith(), walkerWith(), walkerWith()}
+	walks[1].hidden = true
+	walks[2].ignores = false
+	walks[3].maxDepth = 1
+	walks[4].maxDepth = 0
+	walks[5].types = newFileTypes(ref []string{"txt"}, ref none).Expect("a type")
+	wants := []string{
+		".h.go a.go b.txt c/d.go c/e/f.go ",
+		".h.go .hidden/g.go .ignore .k.txt a.go b.txt c/d.go c/e/f.go ",
+		"a.go b.txt c/d.go c/e/f.go out/x.go ",
+		".h.go a.go b.txt ",
+		"",
+		".k.txt b.txt ",
+	}
+
+	for i := 0; i < len(walks); i++ {
+		names, failures := walked(ref walks[i], ref root, ref none)
+		expect.EqualText(ref names, ref wants[i])
+		expect.Empty(ref failures)
+	}
+}
+
+// A glob that keeps leaves every other file out, whatever the ignore
+// files say, and one after a ! leaves out what it matches.
+func TestWalkGlobs() {
+	dir := planter()
+	plant(ref dir, "r/#a", "")
+	root := dir.Join("r")
+	cases := [][]string{{"*.go"}, {"!*.go"}, {"*.{go,txt}", "!c"}, {"out"}, {"#*"}}
+	wants := []string{".h.go a.go c/d.go c/e/f.go ", "#a b.txt ", ".h.go .k.txt a.go b.txt ", "", "#a "}
+	for i := 0; i < len(cases); i++ {
+		walking := walkerWith()
+		walking.choosing = isChoosing(ref cases[i])
+		names, _ := walked(ref walking, ref root, ref cases[i])
+		expect.EqualText(ref names, ref wants[i])
+	}
+}
+
+// Links are passed over, or followed when that is asked for, but for one
+// that leads back to where it is and one that leads nowhere.
+func TestWalkLinks() {
+	dir := planter()
+	root := dir.Join("r/c")
+	if os.Symlink("../b.txt", ref dir.Join("r/c/file")).IsErr() {
+		testing.Skip("the system lets this user make no links")
+	}
+
+	os.Symlink("../out", ref dir.Join("r/c/folder")).Expect("a link")
+	os.Symlink("..", ref dir.Join("r/c/e/back")).Expect("a link")
+	os.Symlink("nowhere", ref dir.Join("r/c/e/broken")).Expect("a link")
+	walking := walkerWith()
+	names, failures := walked(ref walking, ref root, ref []string{})
+	expect.EqualText(ref names, ref "d.go e/f.go ")
+	expect.Empty(ref failures)
+
+	walking.follow = true
+	names, failures = walked(ref walking, ref root, ref []string{})
+	expect.EqualText(ref names, ref "d.go e/f.go file folder/x.go ")
+	expect.Len(ref failures, 2)
+}
+
+// The files of a directory come in batches, none larger than the most.
+func TestWalkBatches() {
+	dir := testing.TempDir()
+	for i := 0; i < batchFiles+1; i++ {
+		plant(ref dir, ref ("f" + string(rune('a'+i%26)) + string(rune('a'+i/26))), "")
+	}
+
+	found := []piece{}
+	failures := []string{}
+	match walkerWith().begin(dir.Path(), shownPrefix(dir.Path()), ref []string{}).Expect("a directory") {
+		directory(here) => walkerWith().walk(ref here, mut found, mut failures),
+		_ => {},
+	}
+
+	expect.Len(ref found, 2)
+}
+
+// A path given that names nothing is refused, and so is a glob that is
+// none.
+func TestWalkerBegin() {
+	expect.True(walkerWith().begin("/no/such", "", ref []string{}).IsErr())
+	expect.True(walkerWith().begin(".", "", ref []string{"[a"}).IsErr())
+}
+
+// The rules of --glob see a path from the current directory on, however
+// that is written, and one elsewhere whole.
+func TestSeenFrom() {
+	current := os.Getwd().Expect("the current directory")
+	expect.Equal(ref seenFrom("./"), ref 2)
+	expect.Equal(ref seenFrom("a/b/"), ref 0)
+	expect.Equal(ref seenFrom(ref (current + "/a/")), ref (len(current) + 1))
+	expect.Equal(ref seenFrom(ref (current + "a/")), ref 0)
+}
+
+// A directory is under itself and under those above it, not under one
+// whose name its own begins with.
+func TestIsUnder() {
+	expect.True(isUnder("/a/b", "/a/b"))
+	expect.True(isUnder("/a/b", "/a"))
+	expect.True(isUnder("/a", "/"))
+	expect.False(isUnder("/ab", "/a"))
+	expect.False(isUnder("/a", "/a/b"))
+}

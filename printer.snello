@@ -1,0 +1,432 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package main
+
+import (
+	"encoding/base64"
+	"encoding/json"
+	"strconv"
+	"unicode/utf8"
+
+	"x/regexp"
+)
+
+// The colors of what is printed, and what ends one.
+const pathColor = "\x1b[35m"
+const numberColor = "\x1b[32m"
+const matchColor = "\x1b[1;31m"
+const plainColor = "\x1b[0m"
+
+// What stands between two groups of lines that are not next to each
+// other, and what follows a path, a number or a column: one mark for a
+// line that was found, another for one of its context.
+const groupBreak = "--\n"
+const foundMark byte = ':'
+const contextMark byte = '-'
+
+// noLimit is a count with no most.
+const noLimit = -1
+
+// A layout says how what is found is printed.
+struct layout impl Copy, Clone {
+	numbers   bool // each line's number
+	column    bool // the column of each line's first match
+	names     bool // the file's name
+	heading   bool // the name once, above the file's lines
+	colors    bool
+	matches   bool // each match alone, not its line
+	zero      bool // a zero byte after a name
+	events    bool // JSON events in place of lines
+	before    int  // the lines of context
+	after     int
+	mostLines int  // the most lines found, or noLimit
+}
+
+// A tally is what was counted in a file.
+struct tally impl Copy, Clone {
+	lines   int // the lines found
+	matches int // the matches in them, counted when they are asked for
+}
+
+// A printer writes the lines found in one text to a buffer. A text that
+// comes in parts is given to it part by part.
+struct printer {
+	layout   layout
+	path     string
+	counts   tally
+	numbered int    // the number of the line that starts at counted
+	counted  int
+	printed  int    // where the lines printed so far end, below 0 when that is in a part let go
+	owed     int    // the lines of context to print after the last one found
+	dropped  int    // the bytes of the file before the text
+	room     int    // the size of the buffer from which no line is added to it, or noLimit
+	started  bool
+}
+
+// newPrinter returns a printer of the lines of the file path names.
+func newPrinter(layout layout, path string) printer {
+	return printer{layout: layout, path: path, numbered: 1, room: noLimit}
+}
+
+// print finds lines in text and writes them to out as the layout says.
+// It reports whether it came to the text's end: where out has no more
+// room it stops, and goes on when it is called again.
+func (p mut printer) print(finder mut lineFinder, text ref []byte, out mut []byte) bool {
+	for !p.isFull() {
+		if p.room != noLimit && len(out) >= p.room {
+			return false
+		}
+
+		line := finder.next(text) ?? break
+		p.counts.lines++
+		if p.layout.before > 0 || p.layout.after > 0 {
+			p.printContext(text, line.start, out)
+			p.owed = p.layout.after
+		}
+
+		p.start(out)
+		match {
+			p.layout.events => p.printEvent(finder, text, line, out),
+			p.layout.matches && finder.inverted => {},
+			p.layout.matches => p.printMatches(finder, text, line, out),
+			_ => p.printLine(finder, text, line, out),
+		}
+
+		p.printed = line.end + 1
+	}
+
+	p.printOwed(text, len(text), out)
+	return true
+}
+
+// isFull reports whether the most lines were found.
+func (p ref printer) isFull() bool {
+	return p.layout.mostLines != noLimit && p.counts.lines >= p.layout.mostLines
+}
+
+// isDone reports whether nothing that comes after can be printed.
+func (p ref printer) isDone() bool {
+	return p.isFull() && p.owed == 0
+}
+
+// contextFrom returns where the context of a line that starts at start
+// starts, past what is printed. For the end of text that is where the
+// part of it starts that may still be printed.
+func (p ref printer) contextFrom(text ref []byte, start int) int {
+	from := start
+	least := max(p.printed, 0)
+	for n := 0; n < p.layout.before && from > least; n++ {
+		from = lineStart(text, from-1, least)
+	}
+
+	return from
+}
+
+// moveBack makes the printer go on in a text that starts by bytes later
+// than text.
+func (p mut printer) moveBack(text ref []byte, by int) {
+	if p.isNumbering() {
+		p.numbered = p.numberAt(text, by)
+	}
+
+	p.counted = 0
+	p.printed -= by
+	p.dropped += by
+}
+
+// start writes what stands above the file's first line: what is between
+// it and the file before, and the heading.
+func (p mut printer) start(out mut []byte) {
+	if p.started {
+		return
+	}
+
+	p.started = true
+	if p.layout.events {
+		p.openFile(out)
+		return
+	}
+
+	out.Extend(ref separatorOf(p.layout).Bytes())
+	if p.layout.heading && p.layout.names {
+		appendPath(out, ref p.path, p.layout)
+		out.Push(if p.layout.zero { 0 } else { lineBreak })
+	}
+}
+
+// printContext writes the context between the last line found and the
+// one that starts at start: what is owed after the first, then what comes
+// before the second, with a break between the two where lines are left
+// out.
+func (p mut printer) printContext(text ref []byte, start int, out mut []byte) {
+	p.printOwed(text, start, out)
+	from := p.contextFrom(text, start)
+	if p.started && from > p.printed && !p.layout.events {
+		out.Extend(ref groupBreak.Bytes())
+	}
+
+	if from < start {
+		p.start(out)
+		p.printPlain(text, from, start, out)
+	}
+}
+
+// printOwed writes the lines owed after the last one found, those that
+// start before end.
+func (p mut printer) printOwed(text ref []byte, end int, out mut []byte) {
+	from := p.printed
+	to := from
+	for ; p.owed > 0 && to < end; p.owed-- {
+		to = lineEnd(text, to) + 1
+	}
+
+	if to > from {
+		p.printPlain(text, from, min(to, len(text)), out)
+	}
+}
+
+// printPlain writes the lines from from up to to as context.
+func (p mut printer) printPlain(text ref []byte, from int, to int, out mut []byte) {
+	at := from
+	for at < to {
+		end := lineEnd(text, at)
+		if p.layout.events {
+			p.printContextEvent(text, at, end, out)
+		} else {
+			p.appendPlace(text, at, noPlace, contextMark, out)
+			out.Extend(ref text[at:end])
+			out.Push(lineBreak)
+		}
+
+		at = end + 1
+	}
+
+	p.printed = at
+}
+
+// printLine writes a line found, its matches in color when there are
+// colors.
+func (p mut printer) printLine(finder mut lineFinder, text ref []byte, line found, out mut []byte) {
+	column := if finder.inverted { 0 } else { line.first.Start - line.start }
+	p.appendPlace(text, line.start, column, foundMark, out)
+	if !p.layout.colors || finder.inverted {
+		out.Extend(ref text[line.start:line.end])
+		out.Push(lineBreak)
+		return
+	}
+
+	at := line.start
+	span := line.first
+	for {
+		out.Extend(ref text[at:span.Start])
+		if span.End > span.Start {
+			appendColored(out, ref text[span.Start:span.End], matchColor)
+		}
+
+		at = span.End
+		span = finder.nextInLine(text, line, span) ?? break
+	}
+
+	out.Extend(ref text[at:line.end])
+	out.Push(lineBreak)
+}
+
+// printMatches writes each match of a line that is not empty on a line
+// of its own.
+func (p mut printer) printMatches(finder mut lineFinder, text ref []byte, line found, out mut []byte) {
+	span := line.first
+	for {
+		if span.End > span.Start {
+			p.appendPlace(text, line.start, span.Start-line.start, foundMark, out)
+			match {
+				p.layout.colors => appendColored(out, ref text[span.Start:span.End], matchColor),
+				_ => out.Extend(ref text[span.Start:span.End]),
+			}
+
+			out.Push(lineBreak)
+		}
+
+		span = finder.nextInLine(text, line, span) ?? break
+	}
+}
+
+// numberAt returns the number of the line that starts at start.
+func (p mut printer) numberAt(text ref []byte, start int) int {
+	p.numbered += text[p.counted:start].Count("\n".Bytes())
+	p.counted = start
+	return p.numbered
+}
+
+// isNumbering reports whether lines are printed with their numbers.
+func (p ref printer) isNumbering() bool {
+	return p.layout.numbers || p.layout.events
+}
+
+// appendPlace writes what stands before a line that starts at start: its
+// file's name, its number and its column, or no column for noPlace, each
+// followed by mark.
+func (p mut printer) appendPlace(text ref []byte, start int, column int, mark byte, out mut []byte) {
+	if p.layout.names && !p.layout.heading {
+		appendPath(out, ref p.path, p.layout)
+		out.Push(if p.layout.zero { 0 } else { mark })
+	}
+
+	if p.layout.numbers {
+		p.appendNumber(p.numberAt(text, start), out)
+		out.Push(mark)
+	}
+
+	if p.layout.column && column != noPlace {
+		p.appendNumber(column+1, out)
+		out.Push(mark)
+	}
+}
+
+// appendNumber writes a number.
+func (p ref printer) appendNumber(n int, out mut []byte) {
+	if p.layout.colors {
+		out.Extend(ref numberColor.Bytes())
+	}
+
+	strconv.AppendInt(out, n, 10)
+	if p.layout.colors {
+		out.Extend(ref plainColor.Bytes())
+	}
+}
+
+// openFile writes the event that comes before those of a file's lines.
+func (p ref printer) openFile(out mut []byte) {
+	out.Extend(ref "{\"type\":\"begin\",\"data\":{\"path\":".Bytes())
+	appendText(out, ref p.path.Bytes())
+	out.Extend(ref "}}\n".Bytes())
+}
+
+// closeFile writes the event that comes after those of a file's lines,
+// with what was counted in it.
+func (p ref printer) closeFile(out mut []byte) {
+	out.Extend(ref "{\"type\":\"end\",\"data\":{\"path\":".Bytes())
+	appendText(out, ref p.path.Bytes())
+	out.Extend(ref ",\"matched_lines\":".Bytes())
+	strconv.AppendInt(out, p.counts.lines, 10)
+	out.Extend(ref ",\"matches\":".Bytes())
+	strconv.AppendInt(out, p.counts.matches, 10)
+	out.Extend(ref "}}\n".Bytes())
+}
+
+// printEvent writes the event of a line found, with its matches.
+func (p mut printer) printEvent(finder mut lineFinder, text ref []byte, line found, out mut []byte) {
+	p.openEvent("match", text, line.start, line.end, out)
+	if !finder.inverted {
+		p.counts.matches += appendSubmatches(finder, text, line, out)
+	}
+
+	out.Extend(ref "]}}\n".Bytes())
+}
+
+// printContextEvent writes the event of a line of context.
+func (p mut printer) printContextEvent(text ref []byte, start int, end int, out mut []byte) {
+	p.openEvent("context", text, start, end, out)
+	out.Extend(ref "]}}\n".Bytes())
+}
+
+// openEvent writes the start of the event of a line, up to its matches.
+// The line is given with its line break, when it has one.
+func (p mut printer) openEvent(kind ref string, text ref []byte, start int, end int, out mut []byte) {
+	out.Extend(ref "{\"type\":\"".Bytes())
+	out.Extend(ref kind.Bytes())
+	out.Extend(ref "\",\"data\":{\"path\":".Bytes())
+	appendText(out, ref p.path.Bytes())
+	out.Extend(ref ",\"lines\":".Bytes())
+	appendText(out, ref text[start:min(end+1, len(text))])
+	out.Extend(ref ",\"line_number\":".Bytes())
+	strconv.AppendInt(out, p.numberAt(text, start), 10)
+	out.Extend(ref ",\"absolute_offset\":".Bytes())
+	strconv.AppendInt(out, p.dropped+start, 10)
+	out.Extend(ref ",\"submatches\":[".Bytes())
+}
+
+// appendPath writes a file's name.
+func appendPath(out mut []byte, path ref string, layout layout) {
+	match {
+		layout.colors => appendColored(out, ref path.Bytes(), pathColor),
+		_ => out.Extend(ref path.Bytes()),
+	}
+}
+
+// appendColored writes text in a color.
+func appendColored(out mut []byte, text ref []byte, color ref string) {
+	out.Extend(ref color.Bytes())
+	out.Extend(text)
+	out.Extend(ref plainColor.Bytes())
+}
+
+// separatorOf returns what stands between the lines of two files: an
+// empty line below a heading, the break between two groups where there
+// is context, and nothing otherwise.
+func separatorOf(layout layout) string {
+	return match {
+		layout.events => "",
+		layout.heading && layout.names => "\n",
+		layout.before > 0 || layout.after > 0 => groupBreak,
+		_ => "",
+	}
+}
+
+// countFound adds the lines found in text to counts, and the matches in
+// them when matches is true, up to mostLines lines.
+func countFound(finder mut lineFinder, text ref []byte, mostLines int, matches bool, counts mut tally) {
+	for mostLines == noLimit || counts.lines < mostLines {
+		line := finder.next(text) ?? break
+		counts.lines++
+		if !matches || finder.inverted {
+			continue
+		}
+
+		span := line.first
+		for {
+			counts.matches++
+			span = finder.nextInLine(text, line, span) ?? break
+		}
+	}
+}
+
+// appendSubmatches writes the matches of a line, their places from its
+// start, and returns how many there are.
+func appendSubmatches(finder mut lineFinder, text ref []byte, line found, out mut []byte) int {
+	count := 0
+	span := line.first
+	for {
+		if count > 0 {
+			out.Push(',')
+		}
+
+		count++
+		out.Extend(ref "{\"match\":".Bytes())
+		appendText(out, ref text[span.Start:span.End])
+		out.Extend(ref ",\"start\":".Bytes())
+		strconv.AppendInt(out, span.Start-line.start, 10)
+		out.Extend(ref ",\"end\":".Bytes())
+		strconv.AppendInt(out, span.End-line.start, 10)
+		out.Push('}')
+		span = finder.nextInLine(text, line, span) ?? break
+	}
+
+	return count
+}
+
+// appendText writes bytes as an object: their text when they are UTF-8,
+// or their base64 when JSON could not hold them.
+func appendText(out mut []byte, data ref []byte) {
+	if utf8.Valid(data) {
+		out.Extend(ref "{\"text\":".Bytes())
+		out.Extend(ref (json.Marshal(ref string(data)).Ok() ?? "\"\"").Bytes())
+		out.Push('}')
+		return
+	}
+
+	out.Extend(ref "{\"bytes\":\"".Bytes())
+	base64.Std.AppendEncode(out, data)
+	out.Extend(ref "\"}".Bytes())
+}

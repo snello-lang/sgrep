@@ -1,0 +1,214 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package main
+
+import (
+	"expect"
+	"os"
+	"strconv"
+	"strings"
+	"testing"
+)
+
+// planted returns a directory with a file of two lines that match, one
+// of none, and a binary one.
+func planted() testing.Dir {
+	dir := testing.TempDir()
+	plant(ref dir, "t/two", "x x\nb\nx\n")
+	plant(ref dir, "t/none", "b\n")
+	plant(ref dir, "t/bin", "x\x00y\n")
+	return dir
+}
+
+// Each report prints what it says of files with and without a match, and
+// nothing of a binary file found in a directory.
+func TestReports() {
+	dir := planted()
+	root := dir.Join("t")
+	cases := [][]string{{"-c", "x"}, {"--count-matches", "x"}, {"-l", "x"}, {"--files-without-match", "x"}, {"-0l", "x"}, {"--files"}, {"-q", "x"}, {"-c", "-v", "x"}, {"-c", "-I", "x"}}
+	wants := []string{
+		"T/two:2\n",
+		"T/two:3\n",
+		"T/two\n",
+		"T/none\n",
+		"T/two\x00",
+		"T/bin\nT/none\nT/two\n",
+		"",
+		"T/none:1\nT/two:1\n",
+		"2\n",
+	}
+
+	for i := 0; i < len(cases); i++ {
+		arguments := []string{"--sort", "path"}
+		arguments.Extend(ref cases[i])
+		arguments.Push(root.Clone())
+		printed, _ := ran(ref arguments)
+		expect.EqualText(ref printed.ReplaceAll(ref root, "T"), ref wants[i])
+	}
+}
+
+// A binary file is said to match when it is given or asked for, and its
+// lines are printed when it is taken as text.
+func TestBinaryFiles() {
+	dir := planted()
+	path := dir.Join("t/bin")
+	printed, _ := ran(ref []string{"x", path.Clone()})
+	expect.EqualText(ref printed, ref (path + ": binary file matches\n"))
+	printed, status := ran(ref []string{"nothing", path.Clone()})
+	expect.EqualText(ref printed, ref "")
+	expect.Equal(ref status, ref statusNone)
+	printed, _ = ran(ref []string{"--binary", "-I", "^x.y", dir.Join("t")})
+	expect.EqualText(ref printed, ref (path + ": binary file matches\n"))
+	printed, _ = ran(ref []string{"-a", "x", path.Clone()})
+	expect.EqualText(ref printed, ref "x\x00y\n")
+}
+
+// A zero byte past the start of a file does not make it binary.
+func TestIsBinary() {
+	text := make([]byte, sampledBytes+1)
+	for i := 0; i < sampledBytes; i++ {
+		text[i] = 'a'
+	}
+
+	expect.False(isBinary(ref text))
+	text[sampledBytes-1] = 0
+	expect.True(isBinary(ref text))
+	expect.False(isBinary("".Bytes()))
+}
+
+// searchedAs returns what is printed of the file at path, the last of the
+// arguments, read as a stream or whole, and whether anything was.
+func searchedAs(arguments ref []string, path ref string, streams bool) (string, bool) {
+	dir := testing.TempDir()
+	out := dir.Join("printed")
+	whole := searchWith(arguments, os.Create(ref out).Expect("a file"))
+	searcher := newFileSearcher(ref whole.plan)
+	found := searcher.search(ref whole, path, true, streams).Expect("the file is searched")
+	expect.True(whole.write(mut searcher, true))
+	return (os.ReadToString(ref out).Expect("what was printed"), found)
+}
+
+// A file read as it comes, in parts, is printed as when it is read whole,
+// for every report and with what is kept from one part to the next. Lines
+// of eight bytes end where the first part does, and the line after that
+// starts with UTF-8's mark.
+func TestStreamsAsFiles() {
+	dir := testing.TempDir()
+	text := []byte{}
+	for line := 0; line < 5*firstBuffer/8; line++ {
+		start := if line == firstBuffer/8 { utf8Mark } else { "abc" }
+		text.Extend(ref start.Bytes())
+		text.Extend(ref if line%8191 < 2 { "need".Bytes() } else { "none".Bytes() })
+		text.Push(lineBreak)
+	}
+
+	plant(ref dir, "in", ref string(text))
+	path := dir.Join("in")
+	cases := [][]string{
+		{"-n", "need"},
+		{"-n", "-C3", "need"},
+		{"-n", "-v", "-B2", "none"},
+		{"-n", "-A9000", "-m2", "need"},
+		{"-n", "-m5", "need"},
+		{"-c", "need"},
+		{"-c", "-v", "need"},
+		{"-c", "-m9", "none"},
+		{"--count-matches", "n"},
+		{"-l", "-v", "abc"},
+		{"-o", "-n", "^abcneed"},
+		{"--json", "-B1", "need"},
+		{"-n", "-v", "^abc"},
+		{"-c", `\Aabc`},
+	}
+
+	for i := 0; i < len(cases); i++ {
+		arguments := cases[i].Clone()
+		arguments.Push(path.Clone())
+		want, wanted := searchedAs(ref arguments, ref path, false)
+		got, found := searchedAs(ref arguments, ref path, true)
+		expect.True(got == want)
+		expect.Equal(ref found, ref wanted)
+		expect.True(found)
+	}
+}
+
+// A stream is read no further when no more is to be printed, when its
+// output cannot be written, and when the search was stopped.
+func TestStreamsEnd() {
+	dir := testing.TempDir()
+	plant(ref dir, "in", ref strings.Repeat("needle\n", firstBuffer).Expect("a text"))
+	path := dir.Join("in")
+	for i := 0; i < 4; i++ {
+		file := if i == 0 { os.Open(ref path) } else { os.Create(ref dir.Join("printed")) }
+		arguments := []string{"needle", path.Clone()}
+		match i {
+			1 => arguments.Extend(ref []string{"-m", "1"}),
+			3 => arguments.Push("-c"),
+			_ => {},
+		}
+
+		whole := searchWith(ref arguments, file.Expect("a file"))
+		if i > 1 {
+			whole.queue.stop()
+		}
+
+		searcher := newFileSearcher(ref whole.plan)
+		_ = searcher.search(ref whole, ref path, true, true).Expect("the file is searched")
+		expect.False(searcher.reader.isEnded())
+	}
+}
+
+// A stream in which a zero byte comes after lines that were printed is
+// said to match when more of it does, and nothing raw is printed.
+func TestStreamsBinary() {
+	dir := testing.TempDir()
+	lines := strings.Repeat("needle\n", firstBuffer/7).Expect("a text")
+	path := dir.Join("in")
+	rests := []string{"none\nneedle\x00\n", "none\x00\n"}
+	ends := []string{"in: binary file matches\n", ""}
+	for i := 0; i < len(rests); i++ {
+		plant(ref dir, "in", ref (lines + lines + rests[i]))
+		printed, _ := searchedAs(ref []string{"-A1", "needle", path.Clone()}, ref path, true)
+		expect.True(printed.HasPrefix("needle\nneedle\n"))
+		expect.True(printed.HasSuffix(ref ("needle\n" + (if i == 0 { dir.Path() + "/" } else { "" }) + ends[i])))
+		expect.False(printed.Contains("\x00"))
+	}
+}
+
+// Every byte of a stream past its first part is looked at for a zero
+// byte: behind a context kept that is longer than what is looked at of a
+// file, and behind a line as long. As text such a stream is printed, and
+// past the most lines asked for nothing is said of it.
+func TestStreamsBinaryLate() {
+	dir := testing.TempDir()
+	path := dir.Join("in")
+	none := strings.Repeat("none abcd\n", 3*firstBuffer/10).Expect("a text")
+	long := strings.Repeat("a", firstBuffer+firstBuffer/2).Expect("a line")
+	texts := []string{"need first\n" + none + "need \x00 here\nnone\n", "need " + long + "\n" + none + "need \x00 here\n"}
+	says := path + ": binary file matches\n"
+	for i := 0; i < len(texts); i++ {
+		plant(ref dir, "in", ref texts[i])
+		for _, before := range []string{"-B0", "-B2", "-B20000"} {
+			printed, _ := searchedAs(ref []string{before.Clone(), "need", path.Clone()}, ref path, true)
+			expect.True(printed.HasPrefix("need "))
+			expect.True(printed.HasSuffix(ref says))
+			expect.False(printed.Contains("\x00"))
+		}
+
+		printed, _ := searchedAs(ref []string{"-a", "need", path.Clone()}, ref path, true)
+		expect.True(printed.HasSuffix("need \x00 here\n"))
+		printed, _ = searchedAs(ref []string{"-m1", "-A20000", "need", path.Clone()}, ref path, true)
+		expect.False(printed.Contains("binary file matches"))
+		expect.False(printed.Contains("\x00"))
+	}
+}
+
+// The place of a line in its file counts the mark the file starts with.
+func TestOffsetsPastMark() {
+	dir := testing.TempDir()
+	plant(ref dir, "in", ref (utf8Mark + "needle\n"))
+	printed, _ := searchedAs(ref []string{"--json", "needle", dir.Join("in")}, ref dir.Join("in"), false)
+	expect.Contains(ref printed, ref ("\"absolute_offset\":" + strconv.Itoa(len(utf8Mark))))
+}

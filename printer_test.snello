@@ -1,0 +1,158 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package main
+
+import "expect"
+
+// printed returns what a printer with the layout given prints of the
+// lines of text that match pattern.
+func printed(layout layout, pattern ref string, text ref string) string {
+	out := []byte{}
+	lines := newPrinter(layout, "f")
+	lines.print(mut finderOf(pattern, false), text.Bytes(), mut out)
+	return string(out)
+}
+
+// Each part of a layout prints what it says before the lines found.
+func TestPrinterLayouts() {
+	text := "a b\nc\nb b\n"
+	plain := layout{mostLines: noLimit}
+	cases := []layout{plain, plain, plain, plain, plain, plain, plain}
+	cases[1].numbers = true
+	cases[2].names = true
+	cases[2].column = true
+	cases[3].names = true
+	cases[3].heading = true
+	cases[3].numbers = true
+	cases[4].matches = true
+	cases[4].column = true
+	cases[5].names = true
+	cases[5].zero = true
+	cases[6].colors = true
+	cases[6].names = true
+	wants := []string{
+		"a b\nb b\n",
+		"1:a b\n3:b b\n",
+		"f:3:a b\nf:1:b b\n",
+		"\nf\n1:a b\n3:b b\n",
+		"3:b\n1:b\n3:b\n",
+		"f\x00a b\nf\x00b b\n",
+		"\x1b[35mf\x1b[0m:a \x1b[1;31mb\x1b[0m\n\x1b[35mf\x1b[0m:\x1b[1;31mb\x1b[0m \x1b[1;31mb\x1b[0m\n",
+	}
+
+	for i := 0; i < len(cases); i++ {
+		expect.EqualText(ref printed(cases[i], "b", text), ref wants[i])
+	}
+}
+
+// Context is printed once where two groups meet, and a break stands
+// where lines are left out between them.
+func TestPrinterContext() {
+	text := "1\n2\nx\n4\n5\n6\n7\nx\nx\n10\n11"
+	around := layout{numbers: true, before: 1, after: 1, mostLines: noLimit}
+	expect.EqualText(ref printed(around, "x", text), ref "--\n2-2\n3:x\n4-4\n--\n7-7\n8:x\n9:x\n10-10\n")
+	around.before = 2
+	around.after = 2
+	expect.EqualText(ref printed(around, "x", text), ref "--\n1-1\n2-2\n3:x\n4-4\n5-5\n6-6\n7-7\n8:x\n9:x\n10-10\n11-11\n")
+}
+
+// With a most, the lines after the last one found are still its context.
+func TestPrinterMostLines() {
+	one := layout{numbers: true, after: 1, mostLines: 1}
+	expect.EqualText(ref printed(one, "x", "x\nx\nx\n"), ref "--\n1:x\n2-x\n")
+
+	out := []byte{}
+	lines := newPrinter(one, "f")
+	lines.print(mut finderOf("x", false), "x\n".Bytes(), mut out)
+	expect.True(lines.isFull())
+	expect.False(lines.isDone())
+	one.mostLines = 0
+	expect.EqualText(ref printed(one, "x", "x\n"), ref "")
+}
+
+// A text given in parts is printed as it is when given whole, wherever
+// it is cut.
+func TestPrinterParts() {
+	text := "1\nx2\n3\n4\n5\nx6\n7\n8\nx9\n10\n"
+	around := layout{numbers: true, before: 2, after: 1, mostLines: noLimit}
+	for before := 0; before < 8; before++ {
+		around.before = before % 4
+		around.events = before >= 4
+		whole := printed(around, "x", text)
+		for cut := 0; cut < len(text); cut++ {
+			if text[cut] != lineBreak {
+				continue
+			}
+
+			out := []byte{}
+			finder := finderOf("x", false)
+			lines := newPrinter(around, "f")
+			first := text[:cut+1].Bytes()
+			lines.print(mut finder, first, mut out)
+			kept := lines.contextFrom(first, len(first))
+			lines.moveBack(first, kept)
+			finder.moveBack(kept)
+			lines.print(mut finder, text[kept:].Bytes(), mut out)
+			expect.EqualText(ref string(out), ref whole)
+		}
+	}
+}
+
+// Where the buffer has no more room the printer stops, and goes on when
+// it is emptied, to print the same.
+func TestPrinterRoom() {
+	text := "x1\n2\n3\nx4\nx5\n6\n"
+	around := layout{numbers: true, before: 1, after: 1, mostLines: noLimit}
+	whole := printed(around, "x", text)
+	for room := 1; room < len(whole)+2; room++ {
+		out := []byte{}
+		finder := finderOf("x", false)
+		lines := newPrinter(around, "f")
+		lines.room = room
+		all := ""
+		for !lines.print(mut finder, text.Bytes(), mut out) {
+			expect.True(len(out) >= room)
+			all += string(out)
+			out.Truncate(0)
+		}
+
+		expect.EqualText(ref (all + string(out)), ref whole)
+	}
+}
+
+// The lines are counted, and the matches when they are asked for, up to
+// the most lines.
+func TestCountFound() {
+	text := "b b\na\nb\nb b b\n".Bytes()
+	counts := tally{}
+	countFound(mut finderOf("b", false), text, noLimit, true, mut counts)
+	expect.Equal(ref counts.lines, ref 3)
+	expect.Equal(ref counts.matches, ref 6)
+	counts = tally{}
+	countFound(mut finderOf("b", false), text, 2, false, mut counts)
+	expect.Equal(ref counts.lines, ref 2)
+	expect.Equal(ref counts.matches, ref 0)
+}
+
+// A file's events are its start, its lines with their matches and their
+// context, and its end with what was counted.
+func TestPrinterEvents() {
+	out := []byte{}
+	lines := newPrinter(layout{events: true, after: 1, mostLines: noLimit}, "f\"")
+	lines.print(mut finderOf("b", false), "a\nb b\nc\nd".Bytes(), mut out)
+	lines.closeFile(mut out)
+	expect.EqualText(ref string(out), ref (`{"type":"begin","data":{"path":{"text":"f\""}}}` + "\n" +
+		`{"type":"match","data":{"path":{"text":"f\""},"lines":{"text":"b b\n"},"line_number":2,"absolute_offset":2,"submatches":[{"match":{"text":"b"},"start":0,"end":1},{"match":{"text":"b"},"start":2,"end":3}]}}` + "\n" +
+		`{"type":"context","data":{"path":{"text":"f\""},"lines":{"text":"c\n"},"line_number":3,"absolute_offset":6,"submatches":[]}}` + "\n" +
+		`{"type":"end","data":{"path":{"text":"f\""},"matched_lines":1,"matches":2}}` + "\n"))
+}
+
+// What is not UTF-8 is given in base64.
+func TestAppendText() {
+	out := []byte{}
+	appendText(mut out, "é\n".Bytes())
+	appendText(mut out, "\xff\x00".Bytes())
+	expect.EqualText(ref string(out), ref `{"text":"é\n"}{"bytes":"/wA="}`)
+}

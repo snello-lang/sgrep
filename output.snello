@@ -1,0 +1,53 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package main
+
+import (
+	"io"
+	"os"
+)
+
+// The size from which a task's buffer is written between two files, and
+// the one from which it is written before its file is done.
+const flushFrom = 65536
+const mostHeld = 1 << 20
+
+// An output is where the tasks write what they found. Each writes whole
+// files, or claims the output for one it writes in parts, so that the
+// lines of one are never among those of another.
+struct output {
+	file      os.File
+	separator string  // what stands between two files; each file's lines begin with it
+	started   bool    // something was written
+	claimed   bool    // a task writes a file in parts: no other writes until it is done
+	closed    bool    // the reader is gone or a write failed: nothing more is written
+	failure   string? // why, when it is not that the reader is gone
+}
+
+// newOutput returns an output to file.
+func newOutput(file os.File, separator string) output {
+	return output{file: file, separator: separator, started: false, claimed: false, closed: false, failure: None}
+}
+
+// write writes what a task holds and empties it, without the separator
+// before the very first file. It reports whether more can be written.
+func (o mut output) write(held mut []byte) bool {
+	if len(held) > 0 && !o.closed {
+		from := if o.started { 0 } else { len(o.separator) }
+		o.started = true
+		match o.file.Write(ref held[from:]) {
+			Ok(_) => {},
+			Err(failed) => {
+				o.closed = true
+				if failed.Kind() != io.BrokenPipe {
+					o.failure = Some(failed.Error())
+				}
+			},
+		}
+	}
+
+	held.Truncate(0)
+	return !o.closed
+}

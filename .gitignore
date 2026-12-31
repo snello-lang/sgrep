@@ -1,0 +1,14 @@
+# The program snello build writes at the module's root, the archives
+# release/build.sh writes, and the test binaries snello test -c writes
+# beside a package.
+/sgrep
+/dist/
+*.test
+
+.DS_Store
+Thumbs.db
+
+.idea/
+.vscode/
+*.iml
+.claude/

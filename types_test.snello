@@ -1,0 +1,41 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package main
+
+import "expect"
+
+// A file is searched when a type wanted has its name, or none is wanted,
+// and no type unwanted has it.
+func TestFileTypesAccept() {
+	go_ := newFileTypes(ref []string{"go", "make"}, ref []string{}).Expect("types")
+	expect.True(go_.accepts("a.go"))
+	expect.True(go_.accepts("Makefile"))
+	expect.False(go_.accepts("a.c"))
+	others := newFileTypes(ref []string{}, ref []string{"go"}).Expect("types")
+	expect.False(others.accepts("a.go"))
+	expect.True(others.accepts("a.c"))
+}
+
+// A type that is not in the table is refused by name.
+func TestFileTypesUnknown() {
+	expect.True(newFileTypes(ref []string{"nope"}, ref []string{}).IsErr())
+}
+
+// Every line of the table is a name and globs that are well formed.
+func TestTypeTable() {
+	for _, line := range typeTable.Split("\n") {
+		if len(line) == 0 {
+			continue
+		}
+
+		name, _ := line.SplitOnce(": ").Expect("a name and its globs")
+		expect.True(newFileTypes(ref []string{name.Clone()}, ref []string{}).IsOk())
+	}
+}
+
+// The listing has a comma between two globs.
+func TestTypeListing() {
+	expect.Contains(ref typeListing(), "gomod: go.mod, go.sum, go.work\n")
+}

@@ -1,0 +1,175 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package main
+
+import "strings"
+
+// typeTable has the types of files, one a line: the name, a colon, and
+// the globs of the type's names, spaces between them.
+const typeTable = `ada: *.adb *.ads
+asciidoc: *.adoc *.asc *.asciidoc
+asm: *.asm *.s *.S
+awk: *.awk
+bazel: *.bazel *.bzl BUILD WORKSPACE
+c: *.c *.h *.H *.cats
+clojure: *.clj *.cljc *.cljs *.cljx
+cmake: *.cmake CMakeLists.txt
+config: *.cfg *.conf *.config *.ini
+cpp: *.C *.H *.cc *.cpp *.cxx *.c++ *.h *.hh *.hpp *.hxx *.inl
+crystal: *.cr *.ecr Projectfile shard.yml
+cs: *.cs
+csproj: *.csproj
+css: *.css *.scss
+csv: *.csv
+cuda: *.cu *.cuh
+cython: *.pyx *.pxd *.pxi
+d: *.d
+dart: *.dart
+diff: *.diff *.patch
+docker: *Dockerfile* *.dockerfile
+elixir: *.ex *.exs *.eex *.heex *.leex
+elm: *.elm
+erlang: *.erl *.hrl
+fish: *.fish
+fortran: *.f *.F *.f77 *.F77 *.f90 *.F90 *.f95 *.F95 *.for *.pfo
+fsharp: *.fs *.fsi *.fsx
+go: *.go
+gomod: go.mod go.sum go.work
+gradle: *.gradle *.gradle.kts gradle.properties
+graphql: *.graphql *.graphqls
+groovy: *.groovy *.gradle
+h: *.h *.hh *.hpp
+haskell: *.hs *.lhs *.cpphs *.c2hs *.hsc
+hcl: *.hcl *.tf *.tfvars
+html: *.html *.htm *.ejs
+java: *.java *.jsp *.jspx *.properties
+js: *.js *.jsx *.mjs *.cjs *.vue
+json: *.json *.jsonl composer.lock
+julia: *.jl
+kotlin: *.kt *.kts
+less: *.less
+lisp: *.el *.lisp *.lsp *.jl *.sc *.scm
+llvm: *.ll
+log: *.log
+lua: *.lua
+make: *.mk *.mak [Mm]akefile [Gg][Nn][Uu]makefile Makefile.am Makefile.in
+markdown: *.md *.markdown *.mdown *.mdx *.mkd *.mkdn
+matlab: *.m
+meson: meson.build meson_options.txt
+nim: *.nim *.nimble *.nims
+nix: *.nix
+objc: *.h *.m
+objcpp: *.h *.mm
+ocaml: *.ml *.mli *.mll *.mly
+org: *.org
+pascal: *.pas *.dpr *.lpr *.pp *.inc
+perl: *.pl *.pm *.t *.perl *.plh *.plx
+php: *.php *.php3 *.php4 *.php5 *.php7 *.php8 *.pht *.phtml
+proto: *.proto
+ps: *.ps1 *.psd1 *.psm1 *.cdxml *.ps1xml
+puppet: *.epp *.erb *.pp *.rb
+py: *.py *.pyi
+qml: *.qml
+r: *.R *.r *.Rmd *.Rnw
+racket: *.rkt
+rst: *.rst
+ruby: *.rb *.gemspec *.rbw .irbrc Gemfile Rakefile config.ru
+rust: *.rs
+sass: *.sass *.scss
+scala: *.scala *.sbt
+sh: *.sh *.bash *.zsh *.ksh *.csh *.tcsh .bashrc .bash_profile .profile .zshrc .zshenv
+snello: *.snello snello.mod
+solidity: *.sol
+sql: *.sql *.psql
+svelte: *.svelte
+svg: *.svg
+swift: *.swift
+systemd: *.service *.socket *.timer *.target *.mount *.path
+sv: *.v *.vg *.sv *.svh *.h
+tcl: *.tcl
+tex: *.tex *.ltx *.cls *.sty *.bib *.dtx *.ins
+tf: *.tf *.tfvars *.tf.json *.tfvars.json .terraformrc terraform.rc
+thrift: *.thrift
+toml: *.toml Cargo.lock
+ts: *.ts *.tsx *.cts *.mts
+txt: *.txt
+typst: *.typ
+vb: *.vb
+vhdl: *.vhd *.vhdl
+vim: *.vim .vimrc .gvimrc vimrc gvimrc _vimrc _gvimrc
+vue: *.vue
+wgsl: *.wgsl
+xml: *.xml *.xml.dist *.dtd *.rng *.sch *.xhtml *.xjb *.xsd *.xsl *.xslt
+yacc: *.y
+yaml: *.yaml *.yml
+zig: *.zig
+`
+
+// fileTypes are the types a search is held to, by the globs of names.
+struct fileTypes {
+	wanted   []glob // a file matches one, when there are any
+	unwanted []glob // a file matches none
+}
+
+// newFileTypes returns the types named, or what is wrong with a name.
+func newFileTypes(wanted ref []string, unwanted ref []string) Result<fileTypes, string> {
+	return Ok(fileTypes{wanted: globsOfTypes(wanted)?, unwanted: globsOfTypes(unwanted)?})
+}
+
+// accepts reports whether the file a name is of is searched.
+func (t ref fileTypes) accepts(name ref string) bool {
+	return (len(t.wanted) == 0 || matchesAny(ref t.wanted, name)) && !matchesAny(ref t.unwanted, name)
+}
+
+// matchesAny reports whether one of globs matches name.
+func matchesAny(globs ref []glob, name ref string) bool {
+	for i := 0; i < len(globs); i++ {
+		if globs[i].matches(name) {
+			return true
+		}
+	}
+
+	return false
+}
+
+// globsOfTypes returns the globs of the types named.
+func globsOfTypes(names ref []string) Result<[]glob, string> {
+	globs := []glob{}
+	for i := 0; i < len(names); i++ {
+		listed := globsOfType(ref names[i]) ?? return Err("no type is named " + names[i] + "; --type-list prints them")
+		for _, pattern := range listed.Fields() {
+			globs.Push(newGlob(pattern)?)
+		}
+	}
+
+	return Ok(globs)
+}
+
+// globsOfType returns the globs the table gives a type, or None for a
+// name it does not have.
+func globsOfType(name ref string) string? {
+	for _, line := range typeTable.Split("\n") {
+		listed, globs := line.SplitOnce(": ") ?? continue
+		if listed == name {
+			return Some(globs.Clone())
+		}
+	}
+
+	return None
+}
+
+// typeListing returns the table as --type-list prints it.
+func typeListing() string {
+	var listing strings.Builder
+	for _, line := range typeTable.Split("\n") {
+		name, globs := line.SplitOnce(": ") ?? continue
+		listing.WriteString(name)
+		listing.WriteString(": ")
+		listing.WriteString(ref globs.ReplaceAll(" ", ", "))
+		listing.WriteByte(lineBreak)
+	}
+
+	return listing.String()
+}

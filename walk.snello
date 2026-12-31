@@ -1,0 +1,281 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package main
+
+import (
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+)
+
+// batchFiles is the most files a piece of work has: few enough that the
+// tasks end together, and enough that the queue is seldom asked.
+const batchFiles = 32
+
+// A folder is a directory to walk.
+struct folder {
+	prefix string               // what its files' paths start with: "" or a path that ends in a separator
+	depth  int                  // the directories between it and the one given, 0 for that one
+	levels sync.Arc<ruleLevels> // the rules that hold in the directory above it
+	chosen sync.Arc<rules>      // the rules of --glob, as they see the paths of this walk
+	links  sync.Arc<[]string>   // the directories a link was followed in on the way to it
+}
+
+// A piece is one piece of the work of a search.
+enum piece {
+	named(string)     // a file the command line names
+	streamed(string)  // a pipe or a device the command line names, or standard input
+	files([]string)   // files found in a directory
+	directory(folder)
+}
+
+// An entryKind is what an entry of a directory is to a walk.
+enum entryKind {
+	file
+	subfolder(sync.Arc<[]string>) // with the directories a link was followed in on the way to it
+	neither                       // a device, a pipe, or a link that is not followed
+}
+
+// A walker walks directories and tells which files are searched.
+struct walker {
+	reader   ignoreReader
+	types    fileTypes
+	ignores  bool         // the ignore files are read
+	hidden   bool         // hidden files are searched
+	follow   bool         // symbolic links are followed
+	choosing bool         // --glob names files to search, so that others are not
+	maxDepth int          // the most directories to go down, or noLimit
+	ordered  bool         // files and directories are in the order of their names
+}
+
+// begin returns the piece of work for a path the command line gives, a
+// directory or a file, or why there is none. shown is what the paths
+// under a directory start with.
+func (w ref walker) begin(path ref string, shown string, chosen ref []string) Result<piece, string> {
+	about := match os.Stat(path) {
+		Ok(found) => found,
+		Err(failed) => return Err(path + ": " + failed.Msg),
+	}
+
+	if !about.IsDir() {
+		return Ok(if about.Mode().IsRegular() { named(path.Clone()) } else { streamed(path.Clone()) })
+	}
+
+	root := withoutLinks(path) ?? return Err(path + ": the path cannot be followed")
+	return Ok(directory(folder{
+		levels: if w.ignores { w.reader.levelsAbove(ref root, len(shown)) } else { noLevels() },
+		chosen: sync.NewArc(chosenRules(chosen, seenFrom(ref shown))?),
+		prefix: shown,
+		depth: 0,
+		links: sync.NewArc([]string{}),
+	}))
+}
+
+// walk reads a directory and adds the work in it to found. It adds what
+// went wrong to failures.
+func (w ref walker) walk(here ref folder, found mut []piece, failures mut []string) {
+	if w.maxDepth != noLimit && here.depth >= w.maxDepth {
+		return
+	}
+
+	path := pathOf(ref here.prefix)
+	entries := match os.ReadDir(path) {
+		Ok(read) => read,
+		Err(failed) => {
+			failures.Push(path + ": " + failed.Msg)
+			return
+		},
+	}
+
+	levels := w.levelsIn(here, ref entries)
+	batch := []string{}
+	for _, entry := range ref entries {
+		child := here.prefix + entry.Name()
+		kind := match w.kindOf(here, entry, ref child) {
+			Ok(known) => known,
+			Err(failure) => {
+				failures.Push(failure)
+				continue
+			},
+		}
+
+		match kind {
+			file => {
+				if w.accepts(here, ref levels, ref child, entry.Name(), false) {
+					batch.Push(child)
+				}
+			},
+			subfolder(links) => {
+				if !w.accepts(here, ref levels, ref child, entry.Name(), true) {
+					continue
+				}
+
+				if w.ordered {
+					pushBatch(found, mut batch)
+				}
+
+				found.Push(directory(folder{
+					prefix: child + "/",
+					depth: here.depth + 1,
+					levels: levels.Clone(),
+					chosen: here.chosen.Clone(),
+					links: links,
+				}))
+			},
+			neither => {},
+		}
+
+		if len(batch) == batchFiles {
+			pushBatch(found, mut batch)
+		}
+	}
+
+	pushBatch(found, mut batch)
+}
+
+// kindOf returns what an entry of a directory is, a link what it leads
+// to when links are followed, or what is wrong with the link.
+func (w ref walker) kindOf(here ref folder, entry ref os.DirEntry, path ref string) Result<entryKind, string> {
+	kind := entry.Type()
+	return match {
+		kind.IsRegular() => Ok(file),
+		kind.IsDir() => Ok(subfolder(here.links.Clone())),
+		w.follow && kind == os.ModeSymlink => {
+			match os.Stat(path) {
+				Ok(target) if target.IsDir() => Ok(subfolder(linksPast(here, path)?)),
+				Ok(target) => Ok(if target.Mode().IsRegular() { file } else { neither }),
+				Err(failed) => Err(path + ": " + failed.Msg),
+			}
+		},
+		_ => Ok(neither),
+	}
+}
+
+// levelsIn returns the rules that hold for the entries of a directory.
+func (w ref walker) levelsIn(here ref folder, entries ref []os.DirEntry) sync.Arc<ruleLevels> {
+	names := ruleNames{}
+	if w.ignores {
+		for _, entry := range entries {
+			names.see(entry.Name())
+		}
+	}
+
+	return w.reader.levelsAt(ref here.levels, ref here.prefix, ref names, len(here.prefix), "")
+}
+
+// accepts reports whether a file is searched or a directory walked. What
+// --glob says decides alone; then the ignore files may leave it out, and
+// the types; and a hidden one is left out unless one of them keeps it.
+func (w ref walker) accepts(here ref folder, levels ref sync.Arc<ruleLevels>, path ref string, name ref string, folds bool) bool {
+	match here.chosen.Get().judge(path, name, folds) {
+		kept => return true,
+		left => return false,
+		unsaid => {
+			if w.choosing && !folds {
+				return false
+			}
+		},
+	}
+
+	said := if w.ignores { levels.Get().judge(path, name, folds) } else { unsaid }
+	if said == left || !folds && !w.types.accepts(name) {
+		return false
+	}
+
+	return w.hidden || name[0] != '.' || said == kept || !folds && len(w.types.wanted) > 0
+}
+
+// pathOf returns the path of the directory whose files' paths start with
+// prefix.
+func pathOf(prefix ref string) ref string {
+	return match {
+		len(prefix) == 0 => ".",
+		len(prefix) == 1 => prefix,
+		_ => prefix[:len(prefix)-1],
+	}
+}
+
+// seenFrom returns where the part of a path starts that the rules of
+// --glob see: past a ./, and past the current directory.
+func seenFrom(shown ref string) int {
+	if shown.HasPrefix("./") {
+		return 2
+	}
+
+	current := (os.Getwd().Ok() ?? return 0) + "/"
+	return if shown.HasPrefix(ref current) { len(current) } else { 0 }
+}
+
+// chosenRules returns the rules of --glob, where a glob keeps what it
+// matches and one after a ! leaves it out, the other way round from an
+// ignore file, and a # starts no comment.
+func chosenRules(globs ref []string, skip int) Result<rules, string> {
+	list := []rule{}
+	for i := 0; i < len(globs); i++ {
+		for _, choice := range withoutBraces(ref globs[i]) {
+			written := if choice.HasPrefix("#") { "\\" + choice } else { choice.Clone() }
+			read := readRule(ref written) ?? return Err(globs[i] + ": not a glob")
+			read.keeps = !read.keeps
+			list.Push(read)
+		}
+	}
+
+	return Ok(rules{list: list, skip: skip, above: ""})
+}
+
+// isChoosing reports whether one of globs names files to search, not
+// only files to leave out.
+func isChoosing(globs ref []string) bool {
+	for i := 0; i < len(globs); i++ {
+		if !globs[i].HasPrefix("!") {
+			return true
+		}
+	}
+
+	return false
+}
+
+// linksPast returns the directories links were followed in on the way to
+// where a link of here leads, or what is wrong when that is a directory
+// one of them is in: the walk would come back to the link and never end.
+func linksPast(here ref folder, link ref string) Result<sync.Arc<[]string>, string> {
+	target := withoutLinks(link) ?? return Err(link + ": the link cannot be followed")
+	current := withoutLinks(pathOf(ref here.prefix)) ?? return Err(link + ": the link cannot be followed")
+	links := here.links.Get().Clone()
+	links.Push(current)
+	for i := 0; i < len(links); i++ {
+		if isUnder(ref links[i], ref target) {
+			return Err(link + ": the link leads back to a directory it is in")
+		}
+	}
+
+	return Ok(sync.NewArc(links))
+}
+
+// withoutLinks returns the whole path of what path names, with no link
+// in it and a slash between its names, or None when it names nothing.
+func withoutLinks(path ref string) string? {
+	return Some(filepath.ToSlash(ref os.EvalSymlinks(ref os.Abs(path).Ok()?).Ok()?))
+}
+
+// isUnder reports whether path is directory or in it.
+func isUnder(path ref string, directory ref string) bool {
+	return path.HasPrefix(directory) && (len(path) == len(directory) || directory == "/" || path[len(directory)] == separator)
+}
+
+// shownPrefix returns what the paths of the files in a directory start
+// with, from its path as it was given.
+func shownPrefix(path ref string) string {
+	return if len(path) > 0 && filepath.IsSeparator(path[len(path)-1]) { path.Clone() } else { path + "/" }
+}
+
+// pushBatch adds the files of batch to found, when there are any, and
+// empties it.
+func pushBatch(found mut []piece, batch mut []string) {
+	if len(batch) > 0 {
+		found.Push(files(take(mut batch)))
+	}
+}

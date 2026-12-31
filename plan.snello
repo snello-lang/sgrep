@@ -1,0 +1,185 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package main
+
+import (
+	"os"
+
+	"x/regexp"
+)
+
+// A report says what is printed of a file.
+enum report impl Copy, Clone, Eq {
+	foundLines   // the lines found
+	events       // the lines found, as JSON events
+	lineCount    // how many there are
+	matchCount   // how many matches there are
+	namesWith    // its name, when a line is found
+	namesWithout // its name, when none is
+	namesAll     // its name, with no search
+	nothing      // nothing, and the search ends at the first line found
+}
+
+// mostTasks is the most tasks that search at once, however many are asked
+// for: more than any machine gains from, and few enough to cost little.
+const mostTasks = 256
+
+// A plan is all that the tasks of a search share and none changes.
+struct plan {
+	pattern  regexp.Regexp
+	walker   walker
+	layout   layout
+	report   report
+	inverted bool          // the lines that do not match are found
+	text     bool          // binary files are searched as text
+	binary   bool          // binary files found in a directory are searched too
+	alone    bool          // one file is searched, so that what is found in it may be written in parts
+	tasks    int           // the tasks that may search one large file
+	prompt   bool          // what is found is written after each file, for someone who waits for it
+}
+
+// planOf returns the plan the options describe, the first pieces of its
+// work, the first to be done last, and what is wrong with the paths that
+// give none. It returns what is wrong with the options. What is found is
+// printed to file.
+func planOf(given ref options, file ref os.File) Result<(plan, []piece, []string), string> {
+	patterns, firstPath := if given.Files { ([]string{}, 0) } else { patternsOf(given)? }
+	paths := given.Operands[firstPath:].Clone()
+	inside := len(paths) == 0 && (given.Files || !hasInput()) // the current directory is searched
+	if len(paths) == 0 && !inside {
+		paths.Push(standardInput.Clone())
+	}
+
+	walking := walkerOf(given)?
+	_ = chosenRules(ref given.Glob, 0)?
+	pieces := []piece{}
+	missing := []string{}
+	if inside {
+		pieces.Push(walking.begin(".", "", ref given.Glob)?)
+	}
+
+	for i := len(paths) - 1; i >= 0; i-- {
+		if paths[i] == standardInput {
+			if !paths[:i].Contains(ref standardInput) { // it is read once, however often it is given
+				pieces.Push(streamed(standardInput.Clone()))
+			}
+
+			continue
+		}
+
+		match walking.begin(ref paths[i], shownPrefix(ref paths[i]), ref given.Glob) {
+			Ok(first) => pieces.Push(first),
+			Err(failure) => missing.Push(failure),
+		}
+	}
+
+	missing.Reverse()
+	several := len(paths) > 1
+	for i := 0; i < len(pieces); i++ {
+		several = several || isDirectory(ref pieces[i])
+	}
+
+	return Ok((plan{
+		pattern: compilePatterns(ref patterns, given)?,
+		walker: walking,
+		layout: layoutOf(given, file, several, len(paths) == 1 && paths[0] == standardInput)?,
+		report: reportOf(given),
+		inverted: given.InvertMatch,
+		text: given.Text,
+		binary: given.Binary || given.Unrestricted > 2,
+		alone: !several,
+		tasks: tasksOf(given)?,
+		prompt: file.IsTerminal(),
+	}, pieces, missing))
+}
+
+// reportOf returns what is printed of each file.
+func reportOf(given ref options) report {
+	return match {
+		given.Files => namesAll,
+		given.Quiet => nothing,
+		given.JSON => events,
+		given.FilesWithMatches => namesWith,
+		given.FilesWithoutMatch => namesWithout,
+		given.InvertMatch && (given.CountMatches || given.Count) => lineCount, // a line that does not match holds no match to count
+		given.CountMatches || given.Count && given.OnlyMatching => matchCount,
+		given.Count => lineCount,
+		_ => foundLines,
+	}
+}
+
+// walkerOf returns the walker that finds the files to search.
+func walkerOf(given ref options) Result<walker, string> {
+	ignores := given.Ignore && given.Unrestricted == 0
+	return Ok(walker{
+		reader: if ignores { newIgnoreReader() } else { ignoreReader{personal: ""} },
+		types: newFileTypes(ref given.Type, ref given.TypeNot)?,
+		ignores: ignores,
+		hidden: given.Hidden || given.Unrestricted > 1,
+		follow: given.Follow,
+		choosing: isChoosing(ref given.Glob),
+		maxDepth: countOf(given.MaxDepth, "--max-depth", noLimit)?,
+		ordered: given.Sort == Path,
+	})
+}
+
+// layoutOf returns how what is found is printed. The defaults on a
+// terminal are for a person, and otherwise for a program that reads the
+// lines.
+func layoutOf(given ref options, file ref os.File, several bool, onlyInput bool) Result<layout, string> {
+	person := file.IsTerminal()
+	around := countOf(given.Context, "--context", 0)?
+	return Ok(layout{
+		numbers: given.LineNumber ?? (person && !onlyInput || given.Column),
+		column: given.Column,
+		names: (given.WithFilename ?? several) && !given.NoFilename,
+		heading: given.Heading ?? person,
+		colors: match given.Color {
+			Auto => file.HasColors(),
+			Always => true,
+			Never => false,
+		},
+		matches: given.OnlyMatching,
+		events: given.JSON,
+		zero: given.Null,
+		before: countOf(given.BeforeContext, "--before-context", around)?,
+		after: countOf(given.AfterContext, "--after-context", around)?,
+		mostLines: countOf(given.MaxCount, "--max-count", noLimit)?,
+	})
+}
+
+// countOf returns the number a flag gives, or otherwise when it is not
+// given.
+func countOf(given int?, flag ref string, otherwise int) Result<int, string> {
+	count := given ?? return Ok(otherwise)
+	return if count < 0 { Err(flag + ": a number below 0") } else { Ok(count) }
+}
+
+// tasksOf returns the number of tasks to search with: what is asked for,
+// up to the most, and what is fastest for 0 or when nothing is.
+func tasksOf(given ref options) Result<int, string> {
+	asked := countOf(given.Threads, "--threads", 0)?
+	return Ok(if asked == 0 { defaultTasks(os.Cores()) } else { min(asked, mostTasks) })
+}
+
+// isDirectory reports whether a piece of work is a directory to walk.
+func isDirectory(work ref piece) bool {
+	return match work {
+		directory(_) => true,
+		_ => false,
+	}
+}
+
+// hasInput reports whether standard input is a file or a pipe, which is
+// then searched when no path is given.
+func hasInput() bool {
+	return isInput((os.Stdin().Stat().Ok() ?? return false).Mode())
+}
+
+// isInput reports whether something of a mode is given to be read, as a
+// terminal is not.
+func isInput(mode os.FileMode) bool {
+	return mode.IsRegular() || mode.Type() == os.ModeNamedPipe || mode.Type() == os.ModeSocket
+}

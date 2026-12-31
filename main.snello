@@ -1,0 +1,83 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+// Sgrep searches files for the lines that match a pattern. It walks
+// directories, leaves out what their ignore files say, and searches with
+// a task for each core.
+//
+//	sgrep [flags] PATTERN [PATH ...]
+//
+// It ends with status 0 when it found something, 1 when it did not, and
+// 2 when something could not be searched.
+package main
+
+import (
+	"cli"
+	"os"
+	"sync"
+)
+
+// version is the release of sgrep.
+const version = "0.1.0"
+
+// The statuses sgrep ends with.
+const statusFound = 0
+const statusNone = 1
+const statusFailed = 2
+
+func main() {
+	given := match cli.Parse<options>(ref os.Args) {
+		Ok(read) => read,
+		Err(said) => {
+			said.Exit()
+			return
+		},
+	}
+
+	os.Exit(start(ref given, os.Stdout()))
+}
+
+// start does what the options say, printing to file, and returns the
+// status to end with.
+func start(given ref options, file os.File) int {
+	if given.Version || given.TypeList {
+		written := file.WriteString(ref if given.Version { "sgrep " + version + "\n" } else { typeListing() })
+		return if written.IsOk() { statusFound } else { statusFailed }
+	}
+
+	planned, pieces, missing := match planOf(given, ref file) {
+		Ok(made) => made,
+		Err(failure) => {
+			complain(ref failure)
+			return statusFailed
+		},
+	}
+
+	for i := 0; i < len(missing); i++ {
+		complain(ref missing[i])
+	}
+
+	whole := sync.NewArc(newSearch(planned, pieces, len(missing), file))
+	run(whole.Clone(), if given.Sort == Path { 1 } else { whole.Get().plan.tasks })
+	return statusOf(whole.Get())
+}
+
+// statusOf returns the status of a search that has ended. One that
+// ended because its output's reader left found something when it printed
+// something: the file it was printing is not counted yet.
+func statusOf(ended ref search) int {
+	guard := ended.output.Lock()
+	if failure := take(mut guard.Get().failure) {
+		complain(ref failure)
+		return statusFailed
+	}
+
+	found := ended.outcome.found.Load() > 0 || guard.Get().started
+	return match {
+		found && ended.plan.report == nothing => statusFound,
+		ended.outcome.failed.Load() > 0 => statusFailed,
+		found => statusFound,
+		_ => statusNone,
+	}
+}

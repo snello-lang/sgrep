@@ -1,0 +1,141 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package main
+
+import "sync"
+
+// queued is what the tasks have left to do.
+struct queued<T> {
+	pending []T
+	busy    int  // the tasks whose work may still add to it
+	idle    int  // the tasks that wait for work
+	present int  // the tasks that have not left
+	stopped bool // no more is given out
+}
+
+// A workQueue gives work to the tasks of a search. A task that takes a
+// piece of work may find more in it, so the work is done when none is
+// pending and no task is busy. The last piece added is taken first,
+// which goes down a tree before it goes across it, and keeps few pieces
+// pending.
+struct workQueue<T: Send> {
+	state   sync.Mutex<queued<T>>
+	changed sync.Cond             // there is work, or there will be none
+	ended   sync.Cond             // the last task has left, or the queue was stopped
+}
+
+// newWorkQueue returns a queue that holds the work given, the first to
+// be taken last.
+func newWorkQueue<T: Send>(pending []T) workQueue<T> {
+	return workQueue<T>{
+		state: sync.NewMutex(queued<T>{pending: pending, busy: 0, idle: 0, present: 0, stopped: false}),
+		changed: sync.NewCond(),
+		ended: sync.NewCond(),
+	}
+}
+
+// take returns a piece of work, and makes the task busy, or None when
+// none is pending now.
+func (q ref workQueue<T>) take() T? {
+	guard := q.state.Lock()
+	state := guard.Get()
+	if state.stopped {
+		return None
+	}
+
+	piece := state.pending.Pop()?
+	state.busy++
+	return Some(piece)
+}
+
+// wait is take that waits for work, and returns None when all is done.
+func (q ref workQueue<T>) wait() T? {
+	guard := q.state.Lock()
+	guard.Get().idle++
+	_ = q.changed.WaitWhile(mut guard, func(state ref queued<T>) bool {
+		return len(state.pending) == 0 && state.busy > 0 && !state.stopped
+	})
+
+	state := guard.Get()
+	state.idle--
+	if state.stopped {
+		return None
+	}
+
+	piece := state.pending.Pop()?
+	state.busy++
+	return Some(piece)
+}
+
+// finish adds the work found in the piece a task has done, the first of
+// found to be taken first, and makes the task busy no more.
+func (q ref workQueue<T>) finish(found mut []T) {
+	waking := 0
+	ended := false
+	{
+		guard := q.state.Lock()
+		state := guard.Get()
+		state.busy--
+		waking = min(state.idle, len(found))
+		for {
+			state.pending.Push(found.Pop() ?? break)
+		}
+
+		ended = state.busy == 0 && len(state.pending) == 0
+	}
+
+	if ended {
+		q.changed.Broadcast()
+		return
+	}
+
+	for ; waking > 0; waking-- {
+		q.changed.Signal()
+	}
+}
+
+// stop makes every task that asks for work find none, and ends the wait
+// for the tasks.
+func (q ref workQueue<T>) stop() {
+	{
+		guard := q.state.Lock()
+		guard.Get().stopped = true
+	}
+
+	q.changed.Broadcast()
+	q.ended.Broadcast()
+}
+
+// isStopped reports whether the queue was stopped.
+func (q ref workQueue<T>) isStopped() bool {
+	guard := q.state.Lock()
+	return guard.Get().stopped
+}
+
+// enter says that count tasks more take work from the queue.
+func (q ref workQueue<T>) enter(count int) {
+	guard := q.state.Lock()
+	guard.Get().present += count
+}
+
+// leave says that a task takes no more work, and has nothing left to do.
+func (q ref workQueue<T>) leave() {
+	{
+		guard := q.state.Lock()
+		guard.Get().present--
+	}
+
+	q.ended.Broadcast()
+}
+
+// waitEnd waits until every task has left, or until the queue is
+// stopped: a task may then still be at work, or wait for what never
+// comes from a pipe.
+func (q ref workQueue<T>) waitEnd() {
+	guard := q.state.Lock()
+	_ = q.ended.WaitWhile(mut guard, func(state ref queued<T>) bool {
+		return state.present > 0 && !state.stopped
+	})
+}

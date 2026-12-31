@@ -1,0 +1,70 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package main
+
+import (
+	"expect"
+	"os"
+	"testing"
+)
+
+// matchesWith reports whether patterns compiled with the options match
+// text.
+func matchesWith(patterns []string, given options, text ref string) bool {
+	return compilePatterns(ref patterns, ref given).Expect("a pattern").Match(text)
+}
+
+// The first operand is the pattern, unless -e or -f gives patterns.
+func TestPatternsOf() {
+	dir := testing.TempDir()
+	file := dir.Path() + "/patterns"
+	os.WriteString(ref file, "one\r\n\ntwo\n").Expect("the file is written")
+
+	patterns, start := patternsOf(ref options{Operands: []string{"p", "a"}}).Expect("a pattern")
+	expect.EqualSlice(ref patterns, ref []string{"p"})
+	expect.Equal(ref start, ref 1)
+
+	patterns, start = patternsOf(ref options{Regexp: []string{"e"}, File: []string{file}, Operands: []string{"a"}}).Expect("patterns")
+	expect.EqualSlice(ref patterns, ref []string{"e", "one", "", "two"})
+	expect.Equal(ref start, ref 0)
+
+	expect.True(patternsOf(ref options{}).IsErr())
+	expect.True(patternsOf(ref options{File: []string{dir.Path() + "/none"}}).IsErr())
+}
+
+// Each option that changes what a pattern matches does so, for one
+// pattern and for several.
+func TestCompilePatterns() {
+	expect.True(matchesWith([]string{"b.", "x"}, options{}, "abc"))
+	expect.False(matchesWith([]string{}, options{}, "abc"))
+	expect.False(matchesWith([]string{"b."}, options{FixedStrings: true}, "abc"))
+	expect.True(matchesWith([]string{"b."}, options{FixedStrings: true}, "ab."))
+	expect.True(matchesWith([]string{"B"}, options{IgnoreCase: true}, "abc"))
+	expect.True(matchesWith([]string{"b"}, options{SmartCase: true}, "ABC"))
+	expect.False(matchesWith([]string{"b", "C"}, options{SmartCase: true}, "ac"))
+	expect.False(matchesWith([]string{"b"}, options{WordRegexp: true}, "abc"))
+	expect.True(matchesWith([]string{"b"}, options{WordRegexp: true}, "a b c"))
+	expect.False(matchesWith([]string{"a|b"}, options{LineRegexp: true}, "ab"))
+	expect.True(matchesWith([]string{"a|ab"}, options{LineRegexp: true}, "ab"))
+}
+
+// Each pattern is refused for what is wrong with it alone.
+func TestCompilePatternsRefused() {
+	expect.True(compilePatterns(ref []string{"a)|(b", "c"}, ref options{}).IsErr())
+	expect.True(compilePatterns(ref []string{"a)|(b"}, ref options{LineRegexp: true}).IsErr())
+	expect.True(compilePatterns(ref []string{"("}, ref options{}).IsErr())
+}
+
+// A letter in upper case counts where the pattern matches it, and not in
+// an escape.
+func TestHoldsUpper() {
+	expect.False(holdsUpper(ref []string{"a", "\\W\\pL\\p{Greek}\\x{AF}é"}, false))
+	expect.False(holdsUpper(ref []string{"\\xAFa"}, false))
+	expect.True(holdsUpper(ref []string{"a", "\\p{Greek}B"}, false))
+	expect.True(holdsUpper(ref []string{"\\pLB"}, false))
+	expect.True(holdsUpper(ref []string{"\\\\B"}, false))
+	expect.True(holdsUpper(ref []string{"\\W"}, true))
+	expect.True(holdsUpper(ref []string{"É"}, false))
+}

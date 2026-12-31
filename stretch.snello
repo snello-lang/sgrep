@@ -1,0 +1,147 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package main
+
+import (
+	"io"
+	"os"
+	"sync"
+	"task"
+)
+
+// stretchBytes is about how long a stretch of a large file is: long
+// enough that starting a task for it costs little, and short enough that
+// the tasks end together.
+const stretchBytes = 2 << 20
+
+// A stretch is a part of a large file, whole lines of it, that one task
+// searches while others search the rest.
+struct stretch {
+	pages  sync.Arc<os.MappedFile>
+	start  int
+	end    int
+	path   string
+	layout layout
+	report report
+	before <-chan int              // the number of its first line, from the stretch before
+	after  chan<- int              // the number of the first line after it, to the next
+}
+
+// What was found in a stretch.
+struct stretchFound {
+	finder lineFinder // the one it was searched with, for another stretch
+	out    []byte
+	counts tally
+}
+
+// searchStretch searches a stretch. The number of its first line is
+// known once each stretch before it has counted its line breaks, which
+// takes far less than searching.
+func searchStretch(part stretch, finder lineFinder) stretchFound {
+	text := ref part.pages.Get().Bytes()[part.start:part.end]
+	out := []byte{}
+	lines := newPrinter(part.layout, part.path)
+	finder.reset()
+	if lines.isNumbering() {
+		breaks := text.Count("\n".Bytes())
+		lines.numbered = <-part.before ?? 1
+		part.after <- lines.numbered + breaks
+	}
+
+	if part.report == foundLines || part.report == events {
+		lines.started = true
+		lines.dropped = part.start
+		_ = lines.print(mut finder, text, mut out)
+	} else {
+		countFound(mut finder, text, noLimit, part.report == matchCount, mut lines.counts)
+	}
+
+	return stretchFound{finder: finder, out: out, counts: lines.counts}
+}
+
+// largePages returns the pages of the file the reader has when several
+// tasks are to search it: it is long, and what is printed of a line does
+// not depend on those around it.
+func (s ref fileSearcher) largePages(plan ref plan) sync.Arc<os.MappedFile>? {
+	layout := ref plan.layout
+	if plan.tasks == 1 || layout.before > 0 || layout.after > 0 || layout.mostLines != noLimit {
+		return None
+	}
+
+	return match ref s.reader.source {
+		mapped(pages) if pages.Get().Len() > 2*stretchBytes => Some(pages.Clone()),
+		_ => None,
+	}
+}
+
+// searchStretches searches a large file with the tasks the plan allows,
+// a stretch each at a time, and gives lines what is found, in the file's
+// order. It ends early when the report needs one line and one is found.
+func (s mut fileSearcher) searchStretches(whole ref search, pages ref sync.Arc<os.MappedFile>, report report, lines mut printer) Result<(), io.Error> {
+	plan := ref whole.plan
+	text := pages.Get().Bytes()
+	prints := report == foundLines || report == events
+	single := report == nothing || report == namesWith || report == namesWithout
+	finders := []lineFinder{}
+	running := []task.Handle<stretchFound>?{}
+	for i := 0; i < plan.tasks; i++ {
+		running.Push(None)
+	}
+
+	first := make(chan int, 1)
+	first <- 1
+	var before <-chan int = first
+	at := len(text) - len(s.reader.text())
+	started := 0
+	joined := 0
+	for joined < started || at < len(text) {
+		if at < len(text) && started-joined < plan.tasks {
+			end := min(lineEnd(text, min(at+stretchBytes, len(text)))+1, len(text))
+			next := make(chan int, 1)
+			part := stretch{
+				pages: pages.Clone(),
+				start: at,
+				end: end,
+				path: lines.path.Clone(),
+				layout: plan.layout,
+				report: report,
+				before: before,
+				after: next.Clone(),
+			}
+
+			before = next
+			finder := finders.Pop() ?? newLineFinder(plan.pattern.Searcher(), plan.inverted)
+			running[started%plan.tasks] = Some(spawn searchStretch(part, finder))
+			started++
+			at = end
+			continue
+		}
+
+		handle := take(mut running[joined%plan.tasks]) ?? break
+		joined++
+		found := match handle.Join() {
+			Ok(ended) => ended,
+			Err(failed) => return Err(io.NewError("search", lines.path.Clone(), failed.Message().Clone(), io.Other)),
+		}
+
+		finders.Push(found.finder)
+		lines.counts.lines += found.counts.lines
+		lines.counts.matches += found.counts.matches
+		if prints && found.counts.lines > 0 {
+			lines.start(mut s.out)
+			s.out.Extend(ref found.out)
+		}
+
+		if plan.alone || len(s.out) >= mostHeld {
+			_ = whole.write(s, false)
+		}
+
+		if single && lines.counts.lines > 0 || whole.queue.isStopped() {
+			at = len(text)
+		}
+	}
+
+	return Ok(())
+}

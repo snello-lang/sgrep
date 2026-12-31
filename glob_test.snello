@@ -1,0 +1,101 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package main
+
+import "expect"
+
+// A globCase is a glob, a path and whether the one matches the other.
+struct globCase {
+	pattern string
+	path    string
+	matches bool
+}
+
+// Each part of a glob matches what .gitignore says it does, alone and
+// where a part before it must give way.
+func TestGlobMatches() {
+	cases := []globCase{
+		globCase{"a.txt", "a.txt", true},
+		globCase{"a.txt", "a.txt2", false},
+		globCase{"*.txt", "a.txt", true},
+		globCase{"*.txt", ".txt", true},
+		globCase{"*.txt", "d/a.txt", false},
+		globCase{"a*b*c", "aXbYbZc", true},
+		globCase{"a*b*c", "aXbYbZd", false},
+		globCase{"a?c", "abc", true},
+		globCase{"a?c", "a/c", false},
+		globCase{"[a-c]x", "bx", true},
+		globCase{"[!a-c]x", "bx", false},
+		globCase{"[!a-c]x", "dx", true},
+		globCase{"[!a-c]x", "/x", false},
+		globCase{"[]a]x", "]x", true},
+		globCase{"[c-a]x", "cx", true},
+		globCase{"[c-a]x", "bx", false},
+		globCase{"[[:digit:]_]x", "7x", true},
+		globCase{"[[:digit:]_]x", "_x", true},
+		globCase{"[[:digit:]_]x", "ax", false},
+		globCase{"[![:upper:][:space:]]x", "Ax", false},
+		globCase{"[![:upper:][:space:]]x", "ax", true},
+		globCase{"[[:]x", ":x", true},
+		globCase{"[[:x]x", "[x", true},
+		globCase{"[[:punct:]]x", "/x", false},
+		globCase{"\\*.txt", "*.txt", true},
+		globCase{"\\*.txt", "a.txt", false},
+		globCase{"**/a", "a", true},
+		globCase{"**/a", "x/y/a", true},
+		globCase{"**/a", "x/ya", false},
+		globCase{"a/**/b", "a/b", true},
+		globCase{"a/**/b", "a/x/y/b", true},
+		globCase{"a/**/b", "a/xb", false},
+		globCase{"a/**", "a/x/y", true},
+		globCase{"a/**", "a", false},
+		globCase{"**/x*/y", "a/xb/c/xd/y", true},
+		globCase{"**/x*y/z", "xy/xay/z", true},
+		globCase{"a**b", "aXXb", true},
+		globCase{"a**b", "a/b", false},
+		globCase{"", "", true},
+		globCase{"é*", "été", true},
+	}
+
+	for i := 0; i < len(cases); i++ {
+		g := newGlob(ref cases[i].pattern).Expect("a glob")
+		if g.matches(ref cases[i].path) != cases[i].matches {
+			expect.Equal(ref (cases[i].pattern + " on " + cases[i].path), ref "the other answer")
+		}
+	}
+}
+
+// Each class holds the bytes C's isdigit and the like say, for ASCII.
+func TestByteClasses() {
+	sizes := []int{62, 52, 2, 33, 10, 94, 26, 95, 32, 6, 26, 22}
+	for i := 0; i < len(byteClasses); i++ {
+		set := byteSet{}
+		expect.True(set.addClass(ref byteClasses[i].name))
+		held := 0
+		for b := 0; b < 256; b++ {
+			if set.contains(byte(b)) {
+				held++
+			}
+		}
+
+		expect.Equal(ref held, ref sizes[i])
+	}
+}
+
+// A glob that is not well formed says what is wrong.
+func TestGlobRefused() {
+	expect.True(newGlob("[a-z").IsErr())
+	expect.True(newGlob("a\\").IsErr())
+	expect.Contains(ref expect.IsErr(newGlob("[[:nope:]]")), "nope")
+}
+
+// A glob with braces stands for one of each choice, in their order.
+func TestWithoutBraces() {
+	expect.EqualSlice(ref withoutBraces("*.{rs,toml}"), ref []string{"*.rs", "*.toml"})
+	expect.EqualSlice(ref withoutBraces("{a,b{c,d}}e"), ref []string{"ae", "bce", "bde"})
+	expect.EqualSlice(ref withoutBraces("{a,b}{c,d}"), ref []string{"ac", "ad", "bc", "bd"})
+	expect.EqualSlice(ref withoutBraces("a{b"), ref []string{"a{b"})
+	expect.EqualSlice(ref withoutBraces("a\\{b,c}"), ref []string{"a\\{b,c}"})
+}

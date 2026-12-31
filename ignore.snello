@@ -1,0 +1,222 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package main
+
+import (
+	"os"
+	"sync"
+)
+
+// The names a directory's rules are read from, and the one that makes it
+// the top of a git repository.
+const ignoreName = ".ignore"
+const gitignoreName = ".gitignore"
+const repositoryName = ".git"
+
+// ruleLevels are the rules that hold in a directory: its own and those
+// of the directories above it. A directory with no rules of its own
+// shares its parent's.
+struct ruleLevels {
+	ignore     []sync.Arc<rules> // of .ignore files, the deepest last
+	git        []sync.Arc<rules> // of the repository: the user's, its own exclude file, and .gitignore files, the deepest last
+	repository bool              // the directory is in a git repository, outside of which .gitignore files say nothing
+}
+
+// judge returns what the rules say of path: a .ignore file before all of
+// git's, and a deeper file before those above it.
+func (l ref ruleLevels) judge(path ref string, name ref string, folder bool) verdict {
+	said := judgeLast(ref l.ignore, path, name, folder)
+	return if said == unsaid { judgeLast(ref l.git, path, name, folder) } else { said }
+}
+
+// judgeLast returns what the last of levels to say anything of path
+// says.
+func judgeLast(levels ref []sync.Arc<rules>, path ref string, name ref string, folder bool) verdict {
+	for i := len(levels) - 1; i >= 0; i-- {
+		said := levels[i].Get().judge(path, name, folder)
+		if said != unsaid {
+			return said
+		}
+	}
+
+	return unsaid
+}
+
+// An ignoreReader reads the rules of directories.
+struct ignoreReader {
+	personal string // the text of the user's own ignore file, for every repository
+}
+
+// newIgnoreReader returns a reader that has read the user's own file.
+func newIgnoreReader() ignoreReader {
+	home := os.UserHomeDir().Ok() ?? return ignoreReader{personal: ""}
+	return ignoreReader{personal: readPersonal(ref home, ref os.Getenv("XDG_CONFIG_HOME"))}
+}
+
+// levelsAt returns the rules that hold in a directory: those of above,
+// and those of the files named in names, which are the directory's. The
+// rules see a path from skip on, after seenBefore.
+func (r ref ignoreReader) levelsAt(above ref sync.Arc<ruleLevels>, prefix ref string, names ref ruleNames, skip int, seenBefore ref string) sync.Arc<ruleLevels> {
+	if !names.ignore && !names.repository && !(names.gitignore && above.Get().repository) {
+		return above.Clone()
+	}
+
+	ignore := above.Get().ignore.Clone()
+	if names.ignore {
+		pushRules(mut ignore, prefix+ignoreName, skip, seenBefore)
+	}
+
+	repository := names.repository || above.Get().repository
+	git := if names.repository { []sync.Arc<rules>{} } else { above.Get().git.Clone() }
+	if names.repository {
+		git.Push(sync.NewArc(readRules(ref r.personal, skip, seenBefore.Clone())))
+		pushRules(mut git, prefix+repositoryName+"/info/exclude", skip, seenBefore)
+	}
+
+	if names.gitignore && repository {
+		pushRules(mut git, prefix+gitignoreName, skip, seenBefore)
+	}
+
+	return sync.NewArc(ruleLevels{ignore: ignore, git: git, repository: repository})
+}
+
+// levelsAbove returns the rules that the directories above root, an
+// absolute path, hold for what is under it. A path under root is seen by
+// them from skip on.
+func (r ref ignoreReader) levelsAbove(root ref string, skip int) sync.Arc<ruleLevels> {
+	levels := noLevels()
+	for i := 0; i < len(root); i++ {
+		if root[i] != separator || i+1 == len(root) {
+			continue
+		}
+
+		prefix := root[:i+1]
+		levels = r.levelsAt(ref levels, prefix, ref namesIn(prefix), skip, ref (root[i+1:] + "/"))
+	}
+
+	return levels
+}
+
+// noLevels returns the rules of no file.
+func noLevels() sync.Arc<ruleLevels> {
+	return sync.NewArc(ruleLevels{ignore: []sync.Arc<rules>{}, git: []sync.Arc<rules>{}, repository: false})
+}
+
+// ruleNames says which of the names that matter a directory has.
+struct ruleNames impl Copy, Clone {
+	ignore     bool
+	gitignore  bool
+	repository bool
+}
+
+// see takes note of a name of the directory.
+func (n mut ruleNames) see(name ref string) {
+	match {
+		name == ignoreName => n.ignore = true,
+		name == gitignoreName => n.gitignore = true,
+		name == repositoryName => n.repository = true,
+		_ => {},
+	}
+}
+
+// namesIn asks the system for the names a directory above the search
+// has, without reading the directory.
+func namesIn(prefix ref string) ruleNames {
+	return ruleNames{
+		ignore: isThere(ref (prefix + ignoreName)),
+		gitignore: isThere(ref (prefix + gitignoreName)),
+		repository: isThere(ref (prefix + repositoryName)),
+	}
+}
+
+// isThere reports whether path names something.
+func isThere(path ref string) bool {
+	return match os.Stat(path) {
+		Ok(_) => true,
+		Err(_) => false,
+	}
+}
+
+// pushRules adds the rules of a file to levels, when it can be read and
+// holds any.
+func pushRules(levels mut []sync.Arc<rules>, path string, skip int, seenBefore ref string) {
+	text := os.ReadFile(ref path).Ok() ?? return
+	read := readRules(ref string(text), skip, seenBefore.Clone())
+	if len(read.list) > 0 {
+		levels.Push(sync.NewArc(read))
+	}
+}
+
+// readPersonal returns the text of the user's own ignore file: the one
+// git's settings name, or the one git reads when they name none. The
+// settings are in the user's home directory, and in the one named, or
+// for "" in the home directory's .config.
+func readPersonal(home ref string, named ref string) string {
+	settings := if len(named) > 0 { named.Clone() } else { home + "/.config" }
+	path := settings + "/git/ignore"
+	for _, file := range []string{settings + "/git/config", home + "/.gitconfig"} {
+		text := os.ReadToString(ref file).Ok() ?? continue
+		if chosen := excludesFile(ref text) {
+			path = if chosen.HasPrefix("~/") { home + chosen[1:] } else { chosen }
+		}
+	}
+
+	return os.ReadToString(ref path).Ok() ?? ""
+}
+
+// excludesFile returns the path that git's settings give for the user's
+// ignore file in their section core, the last when there are several. A
+// setting may stand on the line that starts its section.
+func excludesFile(settings ref string) string? {
+	var path string? = None
+	core := false
+	for _, line := range settings.Split("\n") {
+		setting := line.TrimSpace()
+		if setting.HasPrefix("[") {
+			section, rest := setting[1:].SplitOnce("]") ?? continue
+			core = section.TrimSpace().ToLower() == "core"
+			setting = rest
+		}
+
+		name, value := setting.SplitOnce("=") ?? continue
+		if core && name.TrimSpace().ToLower() == "excludesfile" {
+			path = Some(settingValue(value.TrimSpace()))
+		}
+	}
+
+	return path
+}
+
+// settingValue returns the value of one of git's settings as it is
+// written: without the quotes around it or a part of it, a backslash
+// before a byte, or a comment after it and the spaces before that.
+func settingValue(written ref string) string {
+	value := []byte{}
+	end := 0 // past the last byte that is not a space outside quotes
+	quoted := false
+	for i := 0; i < len(written); i++ {
+		b := written[i]
+		match {
+			b == '"' => {
+				quoted = !quoted
+				continue
+			},
+			b == escapeMark && i+1 < len(written) => {
+				i++
+				value.Push(written[i])
+			},
+			!quoted && (b == '#' || b == ';') => break,
+			!quoted && (b == ' ' || b == '\t') => {
+				value.Push(b)
+				continue
+			},
+			_ => value.Push(b),
+		}
+
+		end = len(value)
+	}
+
+	return string(value[:end])
+}

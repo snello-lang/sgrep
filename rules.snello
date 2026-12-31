@@ -1,0 +1,124 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package main
+
+// What a set of rules says of a path.
+enum verdict impl Copy, Clone, Eq {
+	unsaid // no rule matches it
+	left   // it is left out
+	kept   // it is searched, whatever a rule before said
+}
+
+// A rule is one line of an ignore file.
+struct rule {
+	glob    glob
+	keeps   bool // the line starts with !: what matches is kept
+	folders bool // the line ends in /: only directories match
+	whole   bool // the glob is of the path from the file's directory on, not of a name alone
+}
+
+// Rules are those of one ignore file, or of the command line, for the
+// paths under the directory they are in.
+struct rules {
+	list  []rule
+	skip  int    // the bytes a path starts with that are not of the path the rules see
+	above string // what the rules see before the rest: the directories between theirs and where the search starts
+}
+
+// judge returns what the rules say of the file path names, whose own
+// name is name, a directory when folder is true: the last rule that
+// matches decides.
+func (r ref rules) judge(path ref string, name ref string, folder bool) verdict {
+	for i := len(r.list) - 1; i >= 0; i-- {
+		each := ref r.list[i]
+		if each.folders && !folder {
+			continue
+		}
+
+		matches := match {
+			!each.whole => each.glob.matches(name),
+			len(r.above) == 0 => each.glob.matches(path[r.skip:]),
+			_ => each.glob.matches(ref (r.above + path[r.skip:])),
+		}
+
+		if matches {
+			return if each.keeps { kept } else { left }
+		}
+	}
+
+	return unsaid
+}
+
+// readRule reads a line of an ignore file, or None for one that holds no
+// rule: an empty one, a comment, or one that is not well formed, which
+// matches nothing.
+func readRule(line ref string) rule? {
+	text := withoutEndSpaces(line)
+	if len(text) == 0 || text[0] == '#' {
+		return None
+	}
+
+	keeps := text[0] == '!'
+	if keeps {
+		text = text[1:]
+	}
+
+	folders := text.HasSuffix("/")
+	if folders {
+		text = text[:len(text)-1]
+	}
+
+	whole := text.Contains("/")
+	if text.HasPrefix("/") {
+		text = text[1:]
+	}
+
+	if len(text) == 0 {
+		return None
+	}
+
+	return Some(rule{glob: newGlob(text).Ok()?, keeps: keeps, folders: folders, whole: whole})
+}
+
+// withoutEndSpaces returns a line without the spaces and the carriage
+// return at its end, but for a space after a backslash.
+func withoutEndSpaces(line ref string) ref string {
+	end := len(line)
+	if end > 0 && line[end-1] == '\r' {
+		end--
+	}
+
+	for end > 0 && line[end-1] == ' ' && !isEscaped(line, end-1) {
+		end--
+	}
+
+	return line[:end]
+}
+
+// isEscaped reports whether the byte at at is after a backslash that
+// takes it as it is, and is not itself taken by the one before.
+func isEscaped(line ref string, at int) bool {
+	first := at
+	for first > 0 && line[first-1] == escapeMark {
+		first--
+	}
+
+	return (at-first)%2 == 1
+}
+
+// readRules reads the rules of an ignore file's text, which may start
+// with UTF-8's mark. A rule that can match nothing under above is left
+// out.
+func readRules(text ref string, skip int, above string) rules {
+	list := []rule{}
+	for _, line := range text.TrimPrefix(utf8Mark).Split("\n") {
+		read := readRule(line) ?? continue
+		if !read.whole || read.glob.reaches(ref above) {
+			list.Push(read)
+		}
+	}
+
+	return rules{list: list, skip: skip, above: above}
+}

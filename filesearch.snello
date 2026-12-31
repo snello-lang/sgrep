@@ -1,0 +1,211 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package main
+
+import (
+	"io"
+	"strconv"
+)
+
+// sampledBytes is how much of a file's start is looked at for a zero
+// byte, which makes it binary.
+const sampledBytes = 65536
+
+// inputName is the name standard input is printed with.
+const inputName = "<stdin>"
+
+// shownName returns the name a file is printed with. Only a path that
+// streams is standard input: a file in a directory may be named - too.
+func shownName(path ref string, streams bool) ref string {
+	return if streams && path == standardInput { inputName } else { path }
+}
+
+// A fileSearcher searches files one after another for one task, and
+// keeps its memory from one to the next.
+struct fileSearcher {
+	reader fileReader
+	finder lineFinder
+	out    []byte     // what is still to be written
+	claims bool       // the output is this task's alone, for a file it writes in parts
+}
+
+// newFileSearcher returns a searcher for a task of the plan's search.
+func newFileSearcher(plan ref plan) fileSearcher {
+	return fileSearcher{
+		reader: newFileReader(),
+		finder: newLineFinder(plan.pattern.Searcher(), plan.inverted),
+		out: []byte{},
+		claims: false,
+	}
+}
+
+// search searches a file, given by the command line or found in a
+// directory, and adds what is printed of it to out. With streams it
+// searches what comes from it as it comes. It reports whether anything
+// is printed, or for a plan that prints nothing whether a line was found.
+func (s mut fileSearcher) search(whole ref search, path ref string, given bool, streams bool) Result<bool, io.Error> {
+	plan := ref whole.plan
+	shown := shownName(path, streams)
+	if plan.report == namesAll {
+		s.printName(plan, shown)
+		return Ok(true)
+	}
+
+	s.reader.open(path, streams)?
+	binary := !plan.text && isBinary(s.reader.sample())
+	if binary && !given && !plan.binary {
+		return Ok(false)
+	}
+
+	s.finder.reset()
+	if plan.report == foundLines || plan.report == events {
+		return if binary && plan.report == foundLines { s.printBinary(whole, shown, false) } else { s.printLines(whole, shown) }
+	}
+
+	counts := s.count(whole, plan.report)?
+	return Ok(s.printCounts(plan, shown, counts))
+}
+
+// printLines prints the lines found in the text the reader has.
+func (s mut fileSearcher) printLines(whole ref search, shown ref string) Result<bool, io.Error> {
+	plan := ref whole.plan
+	lines := newPrinter(plan.layout, shown.Clone())
+	lines.dropped = s.reader.mark
+	lines.room = mostHeld
+	match s.largePages(plan) {
+		Some(pages) => s.searchStretches(whole, ref pages, plan.report, mut lines)?,
+		None => s.printParts(whole, mut lines)?,
+	}
+
+	if lines.started && plan.layout.events {
+		lines.closeFile(mut s.out)
+	}
+
+	return Ok(lines.started)
+}
+
+// printParts prints the lines found in each part of a text the reader
+// gives, which for a file is the whole of it. It ends when nothing more
+// can be written, or when a stream turns out to be binary: every byte
+// that comes after the first part is looked at.
+func (s mut fileSearcher) printParts(whole ref search, lines mut printer) Result<(), io.Error> {
+	plan := ref whole.plan
+	for {
+		for !lines.print(mut s.finder, s.reader.text(), mut s.out) {
+			if !whole.write(s, false) {
+				return Ok(())
+			}
+		}
+
+		if s.reader.isEnded() || lines.isDone() {
+			return Ok(())
+		}
+
+		if plan.alone && !whole.write(s, false) || whole.queue.isStopped() {
+			return Ok(())
+		}
+
+		kept := lines.contextFrom(s.reader.text(), len(s.reader.text()))
+		lines.moveBack(s.reader.text(), kept)
+		s.finder.moveBack(kept)
+		looked := len(s.reader.text()) - kept
+		s.reader.advance(kept)?
+		if plan.report == foundLines && !plan.text && s.reader.sample()[looked:].Contains(0) {
+			if !lines.isFull() {
+				lines.started = s.printBinary(whole, ref lines.path, lines.started)?
+			}
+
+			return Ok(())
+		}
+	}
+}
+
+// count returns what the plan counts in the text the reader has, for a
+// report of a file's name or of nothing no more than one line.
+func (s mut fileSearcher) count(whole ref search, report report) Result<tally, io.Error> {
+	if pages := s.largePages(ref whole.plan) {
+		lines := newPrinter(whole.plan.layout, "")
+		s.searchStretches(whole, ref pages, report, mut lines)?
+		return Ok(lines.counts)
+	}
+
+	counts := tally{}
+	most := whole.plan.layout.mostLines
+	if report != lineCount && report != matchCount && most != 0 {
+		most = 1
+	}
+
+	for {
+		text := s.reader.text()
+		countFound(mut s.finder, text, most, report == matchCount, mut counts)
+		if s.reader.isEnded() || counts.lines == most || whole.queue.isStopped() {
+			return Ok(counts)
+		}
+
+		read := len(text)
+		s.finder.moveBack(read)
+		s.reader.advance(read)?
+	}
+}
+
+// printBinary says of a binary file that it matches, when it does, in
+// place of its lines, or of the rest of them when some are printed. It
+// reports whether anything of the file is printed.
+func (s mut fileSearcher) printBinary(whole ref search, shown ref string, started bool) Result<bool, io.Error> {
+	if s.count(whole, nothing)?.lines == 0 {
+		return Ok(started)
+	}
+
+	layout := whole.plan.layout
+	if !started {
+		s.out.Extend(ref separatorOf(layout).Bytes())
+	}
+
+	appendPath(mut s.out, shown, layout)
+	s.out.Extend(ref ": binary file matches\n".Bytes())
+	return Ok(true)
+}
+
+// printCounts prints what the plan says of what was counted in a file,
+// and reports whether that was anything.
+func (s mut fileSearcher) printCounts(plan ref plan, shown ref string, counts tally) bool {
+	return match plan.report {
+		lineCount => s.printCount(plan, shown, counts.lines),
+		matchCount => s.printCount(plan, shown, counts.matches),
+		namesWith if counts.lines > 0 => s.printName(plan, shown),
+		namesWithout if counts.lines == 0 => s.printName(plan, shown),
+		nothing => counts.lines > 0,
+		_ => false,
+	}
+}
+
+// printCount prints a count that is not 0, after the file's name, and
+// reports whether it did.
+func (s mut fileSearcher) printCount(plan ref plan, shown ref string, count int) bool {
+	if count == 0 {
+		return false
+	}
+
+	if plan.layout.names {
+		appendPath(mut s.out, shown, plan.layout)
+		s.out.Push(if plan.layout.zero { 0 } else { foundMark })
+	}
+
+	strconv.AppendInt(mut s.out, count, 10)
+	s.out.Push(lineBreak)
+	return true
+}
+
+// printName prints the file's name alone. It reports true: it printed.
+func (s mut fileSearcher) printName(plan ref plan, shown ref string) bool {
+	appendPath(mut s.out, shown, plan.layout)
+	s.out.Push(if plan.layout.zero { 0 } else { lineBreak })
+	return true
+}
+
+// isBinary reports whether a text's start has a zero byte.
+func isBinary(text ref []byte) bool {
+	return text[:min(len(text), sampledBytes)].Contains(0)
+}

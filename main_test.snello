@@ -1,0 +1,139 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package main
+
+import (
+	"cli"
+	"expect"
+	"os"
+	"strings"
+	"testing"
+)
+
+// ran returns what sgrep prints for the arguments given, and its status.
+func ran(arguments ref []string) (string, int) {
+	dir := testing.TempDir()
+	path := dir.Join("printed")
+	line := []string{"sgrep"}
+	line.Extend(arguments)
+	given := cli.Parse<options>(ref line).Expect("a command line")
+	status := start(ref given, os.Create(ref path).Expect("a file"))
+	return (os.ReadToString(ref path).Expect("what was printed"), status)
+}
+
+// The status says whether something was found, and that something went
+// wrong whatever was found.
+func TestStatus() {
+	dir := planter()
+	root := dir.Join("r")
+	missing := dir.Join("none")
+	cases := [][]string{
+		{"needle", root.Clone()},
+		{"nothing", root.Clone()},
+		{"needle", root.Clone(), missing.Clone()},
+		{"-q", "needle", root.Clone(), missing.Clone()},
+		{"needle", ""},
+		{"(", root.Clone()},
+		{"-t", "nope", "needle", root.Clone()},
+		{"--context=-1", "needle", root.Clone()},
+	}
+
+	wants := []int{statusFound, statusNone, statusFailed, statusFound, statusFailed, statusFailed, statusFailed, statusFailed}
+	for i := 0; i < len(cases); i++ {
+		_, status := ran(ref cases[i])
+		expect.Equal(ref status, ref wants[i])
+	}
+}
+
+// Files are printed with their names when a directory or several files
+// are searched, in the order of the names when it is asked for.
+func TestNames() {
+	dir := planter()
+	root := dir.Join("r/c")
+	printed, _ := ran(ref []string{"--sort", "path", "needle", root.Clone()})
+	expect.EqualText(ref printed, ref (root + "/d.go:needle\n" + root + "/e/f.go:needle\n"))
+	printed, _ = ran(ref []string{"needle", root + "/d.go"})
+	expect.EqualText(ref printed, ref "needle\n")
+	printed, _ = ran(ref []string{"-I", "needle", root.Clone()})
+	expect.EqualText(ref printed, ref "needle\nneedle\n")
+	printed, _ = ran(ref []string{"-H", "needle", root + "/d.go"})
+	expect.EqualText(ref printed, ref (root + "/d.go:needle\n"))
+}
+
+// What stands between two files is not before the first.
+func TestSeparators() {
+	dir := planter()
+	root := dir.Join("r/c")
+	printed, _ := ran(ref []string{"--sort", "path", "--heading", "needle", root.Clone()})
+	expect.EqualText(ref printed, ref (root + "/d.go\nneedle\n\n" + root + "/e/f.go\nneedle\n"))
+	printed, _ = ran(ref []string{"-I", "-C1", "needle", root.Clone()})
+	expect.EqualText(ref printed, ref "needle\n--\nneedle\n")
+}
+
+// The version and the types are printed with no pattern given.
+func TestPrintedAlone() {
+	printed, status := ran(ref []string{"--version"})
+	expect.EqualText(ref printed, ref ("sgrep " + version + "\n"))
+	expect.Equal(ref status, ref statusFound)
+	printed, _ = ran(ref []string{"--type-list"})
+	expect.True(printed == typeListing())
+}
+
+// Many files searched by several tasks are each printed whole.
+func TestManyTasks() {
+	dir := testing.TempDir()
+	text := strings.Repeat("needle\n", 40).Expect("a text")
+	for i := 0; i < 200; i++ {
+		plant(ref dir, ref (string(rune('a'+i%20)) + "/" + string(rune('a'+i/20))), ref text)
+	}
+
+	printed, _ := ran(ref []string{"-j", "4", "needle", dir.Path().Clone()})
+	names := printed.Split("\n")
+	expect.Len(ref names, 200*40+1)
+	for i := 0; i < 200; i++ {
+		for j := 1; j < 40; j++ {
+			expect.True(names[40*i] == names[40*i+j])
+		}
+	}
+}
+
+// What cannot be written is a failure, of the version too.
+func TestPrintedNowhere() {
+	dir := planter()
+	closed := os.Open(ref dir.Join("z.txt")).Expect("a file open for reading")
+	expect.Equal(ref start(ref options{Version: true}, closed), ref statusFailed)
+}
+
+// A search whose output is closed before its file is done has found what
+// it printed.
+func TestStatusOfUnfinished() {
+	dir := planter()
+	path := dir.Join("printed")
+	whole := searchWith(ref []string{"needle", dir.Join("z.txt")}, os.Create(ref path).Expect("a file"))
+	expect.Equal(ref statusOf(ref whole), ref statusNone)
+	searcher := newFileSearcher(ref whole.plan)
+	searcher.out.Extend(ref "needle\n".Bytes())
+	expect.True(whole.write(mut searcher, false))
+	expect.Equal(ref statusOf(ref whole), ref statusFound)
+}
+
+// A file named as standard input is on the command line has its own name
+// when it is found in a directory.
+func TestNameOfDash() {
+	expect.EqualText(shownName("-", false), "-")
+	expect.EqualText(shownName("-", true), ref inputName)
+	expect.EqualText(shownName("a", true), "a")
+}
+
+// Of no lines none is found, whatever is printed of a file.
+func TestNoLines() {
+	dir := planter()
+	path := dir.Join("z.txt")
+	for _, flag := range []string{"-n", "-c", "-l", "-q"} {
+		printed, status := ran(ref []string{flag.Clone(), "-m", "0", "needle", path.Clone()})
+		expect.EqualText(ref printed, ref "")
+		expect.Equal(ref status, ref statusNone)
+	}
+}

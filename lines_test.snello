@@ -1,0 +1,94 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package main
+
+import (
+	"expect"
+	"strconv"
+
+	"x/regexp"
+)
+
+// finderOf returns a finder of the lines pattern matches.
+func finderOf(pattern ref string, inverted bool) lineFinder {
+	compiled := regexp.NewWith(pattern, regexp.Options{Lines: true}).Expect("a pattern")
+	return newLineFinder(compiled.Searcher(), inverted)
+}
+
+// linesFound returns the lines a finder finds in text, each followed by
+// a bar.
+func linesFound(finder mut lineFinder, text ref string) string {
+	lines := ""
+	for {
+		line := finder.next(text.Bytes()) ?? break
+		lines += text[line.start:line.end] + "|"
+	}
+
+	return lines
+}
+
+// A finder gives each line that matches once, whether or not the last
+// ends in a line break, and an inverted one gives the others.
+func TestLineFinderNext() {
+	text := "one\n\ntwo one\nthree\none"
+	expect.EqualText(ref linesFound(mut finderOf("one", false), text), ref "one|two one|one|")
+	expect.EqualText(ref linesFound(mut finderOf("one", true), text), ref "|three|")
+	expect.EqualText(ref linesFound(mut finderOf("^$", false), "a\n\nb\n"), ref "|")
+	expect.EqualText(ref linesFound(mut finderOf("x*", false), "a\nb\n"), ref "a|b|")
+	expect.EqualText(ref linesFound(mut finderOf("z", true), "a\n\nb"), ref "a||b|")
+	expect.EqualText(ref linesFound(mut finderOf("x*", true), "a\nb\n"), ref "")
+	expect.EqualText(ref linesFound(mut finderOf("a", true), ""), ref "")
+}
+
+// A finder that is reset starts another text at its start, and one that
+// is moved back goes on past what it has seen.
+func TestLineFinderMoves() {
+	finder := finderOf("a", false)
+	expect.EqualText(ref linesFound(mut finder, "xxxx\na\n"), ref "a|")
+	finder.reset()
+	expect.EqualText(ref linesFound(mut finder, "a\n"), ref "a|")
+	finder.moveBack(2)
+	expect.EqualText(ref linesFound(mut finder, "ba\n"), ref "ba|")
+	finder.moveBack(0)
+	expect.EqualText(ref linesFound(mut finder, "ba\nca\n"), ref "ca|")
+}
+
+// The matches of a line are given one after another, an empty one only
+// where no other ends, and none of the next line.
+func TestLineFinderNextInLine() {
+	cases := [][2]string{
+		{"a", "aba\na\n"},
+		{"a*", "aab\naa\n"},
+		{"[^é]*", "éa\n"},
+	}
+
+	wants := []string{"0-1 2-3 ", "0-2 3-3 ", "0-0 2-3 "}
+	for i := 0; i < len(cases); i++ {
+		finder := finderOf(ref cases[i][0], false)
+		text := cases[i][1].Bytes()
+		line := finder.next(text).Expect("a line")
+		span := line.first
+		spans := ""
+		for {
+			spans += strconv.Itoa(span.Start) + "-" + strconv.Itoa(span.End) + " "
+			span = finder.nextInLine(text, line, span) ?? break
+		}
+
+		expect.EqualText(ref spans, ref wants[i])
+	}
+}
+
+// The ends of a line are its line breaks or the text's ends, and the
+// next character starts past all the bytes of this one.
+func TestLineEnds() {
+	text := "ab\ncé\n".Bytes()
+	expect.Equal(ref lineStart(text, 1, 0), ref 0)
+	expect.Equal(ref lineStart(text, 4, 0), ref 3)
+	expect.Equal(ref lineStart(text, 5, 4), ref 4)
+	expect.Equal(ref lineEnd(text, 0), ref 2)
+	expect.Equal(ref lineEnd(text, 7), ref 7)
+	expect.Equal(ref nextRune(text, 0), ref 1)
+	expect.Equal(ref nextRune(text, 4), ref 6)
+}

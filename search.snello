@@ -1,0 +1,150 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package main
+
+import (
+	"os"
+	"sync"
+)
+
+// An outcome is what is known of a search when it ends.
+struct outcome {
+	found  sync.Counter // the files printed or, for nothing, matched
+	failed sync.Counter // what could not be searched
+}
+
+// A search is a plan being carried out.
+struct search {
+	plan    plan
+	queue   workQueue<piece>
+	output  sync.Mutex<output>
+	free    sync.Cond          // the output is claimed no more
+	outcome outcome
+}
+
+// newSearch returns the search a plan describes, with its first pieces of
+// work, that prints to file. failed is how much could not be searched so
+// far.
+func newSearch(planned plan, pieces []piece, failed int, file os.File) search {
+	return search{
+		output: sync.NewMutex(newOutput(file, if planned.report == foundLines { separatorOf(planned.layout) } else { "" })),
+		plan: planned,
+		queue: newWorkQueue<piece>(pieces),
+		free: sync.NewCond(),
+		outcome: outcome{found: sync.NewCounter(0), failed: sync.NewCounter(failed)},
+	}
+}
+
+// run carries out the search with the number of tasks given. It returns
+// when they are done, or as soon as nothing more is to be found or can
+// be written: a task that then still reads is left to end with the
+// program.
+func run(whole sync.Arc<search>, tasks int) {
+	queue := ref whole.Get().queue
+	queue.enter(tasks)
+	for i := 0; i < tasks; i++ {
+		spawn work(whole.Clone())
+	}
+
+	queue.waitEnd()
+}
+
+// work is what each task of a search does: it takes pieces of work until
+// none is left.
+func work(whole sync.Arc<search>) {
+	shared := whole.Get()
+	searcher := newFileSearcher(ref shared.plan)
+	found := []piece{}
+	failures := []string{}
+	for {
+		next := match shared.queue.take() {
+			Some(ready) => ready,
+			None => {
+				_ = shared.write(mut searcher, true)
+				shared.queue.wait() ?? break
+			},
+		}
+
+		match ref next {
+			directory(here) => shared.plan.walker.walk(here, mut found, mut failures),
+			named(path) => shared.searchFile(mut searcher, path, true, false, mut failures),
+			streamed(path) => shared.searchFile(mut searcher, path, true, true, mut failures),
+			files(paths) => {
+				for i := 0; i < len(paths); i++ {
+					shared.searchFile(mut searcher, ref paths[i], false, false, mut failures)
+				}
+			},
+		}
+
+		shared.complain(mut failures)
+		shared.queue.finish(mut found)
+	}
+
+	shared.queue.leave()
+}
+
+// searchFile searches one file and writes what the task holds when it is
+// time to.
+func (s ref search) searchFile(searcher mut fileSearcher, path ref string, given bool, streams bool, failures mut []string) {
+	match searcher.search(s, path, given, streams) {
+		Ok(printed) => {
+			if printed {
+				s.outcome.found.Add(1)
+				if s.plan.report == nothing {
+					s.queue.stop()
+				}
+			}
+		},
+		Err(failed) => failures.Push(shownName(path, streams) + ": " + failed.Msg),
+	}
+
+	if s.plan.prompt || searcher.claims || len(searcher.out) >= flushFrom {
+		_ = s.write(searcher, true)
+	}
+}
+
+// write writes what a task holds, and ends the search when nothing more
+// can be written. It reports whether more can. When the file it holds a
+// part of is not done, the output is the task's alone until it is, so
+// that no other file's lines come between.
+func (s ref search) write(searcher mut fileSearcher, done bool) bool {
+	if len(searcher.out) == 0 && !searcher.claims {
+		return true
+	}
+
+	guard := s.output.Lock()
+	if !searcher.claims {
+		_ = s.free.WaitWhile(mut guard, func(output ref output) bool { return output.claimed })
+	}
+
+	open := guard.Get().write(mut searcher.out)
+	guard.Get().claimed = !done
+	if searcher.claims && done {
+		s.free.Broadcast()
+	}
+
+	searcher.claims = !done
+	if !open {
+		s.queue.stop()
+	}
+
+	return open
+}
+
+// complain prints what went wrong on the standard error stream.
+func (s ref search) complain(failures mut []string) {
+	for i := 0; i < len(failures); i++ {
+		s.outcome.failed.Add(1)
+		complain(ref failures[i])
+	}
+
+	failures.Truncate(0)
+}
+
+// complain prints a message on the standard error stream.
+func complain(message ref string) {
+	stream := os.Stderr()
+	_ = stream.WriteString(ref ("sgrep: " + message + "\n"))
+}

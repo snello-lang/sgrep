@@ -1,0 +1,108 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package main
+
+import (
+	"expect"
+	"sync"
+	"task"
+	"time"
+)
+
+// The last piece is taken first, and of what a piece leads to the first
+// before the rest.
+func TestWorkQueueOrder() {
+	queue := newWorkQueue<int>([]int{9, 1})
+	expect.Equal(ref queue.take(), ref Some(1))
+	found := []int{2, 3}
+	queue.finish(mut found)
+	expect.Empty(ref found)
+	expect.Equal(ref queue.wait(), ref Some(2))
+	expect.Equal(ref queue.take(), ref Some(3))
+	expect.Equal(ref queue.take(), ref Some(9))
+	expect.IsNone(queue.take())
+}
+
+// A task that waits is woken by work it can do, while the task that
+// found the work is still at something else.
+func TestWorkQueueWakes() {
+	queue := sync.NewArc(newWorkQueue<int>([]int{1, 2}))
+	_ = queue.Get().take()
+	_ = queue.Get().take()
+	waiting := spawn waitOnce(queue.Clone())
+	for queue.Get().state.Lock().Get().idle == 0 {
+		time.Sleep(time.Millisecond)
+	}
+
+	found := []int{3}
+	queue.Get().finish(mut found)
+	expect.Equal(ref waiting.Join().Ok(), ref Some(Some(3)))
+}
+
+// waitOnce waits for one piece of work and returns it.
+func waitOnce(queue sync.Arc<workQueue<int>>) int? {
+	return queue.Get().wait()
+}
+
+// A queue that is stopped gives nothing out.
+func TestWorkQueueStop() {
+	queue := newWorkQueue<int>([]int{1})
+	queue.stop()
+	expect.IsNone(queue.take())
+	expect.IsNone(queue.wait())
+}
+
+// The end is waited for until every task that entered has left, or until
+// the queue is stopped while they are still at work.
+func TestWorkQueueEnds() {
+	queue := sync.NewArc(newWorkQueue<int>([]int{}))
+	queue.Get().enter(2)
+	queue.Get().leave()
+	ended := sync.NewArc(sync.NewCounter(0))
+	waiting := spawn waitForEnd(queue.Clone(), ended.Clone())
+	time.Sleep(5 * time.Millisecond)
+	expect.Equal(ref ended.Get().Load(), ref 0)
+	queue.Get().leave()
+	expect.True(waiting.Join().IsOk())
+
+	queue.Get().enter(1)
+	expect.False(queue.Get().isStopped())
+	waiting = spawn waitForEnd(queue.Clone(), ended.Clone())
+	time.Sleep(5 * time.Millisecond)
+	queue.Get().stop()
+	expect.True(waiting.Join().IsOk())
+	expect.True(queue.Get().isStopped())
+}
+
+// waitForEnd waits until the work is over, and adds one to ended.
+func waitForEnd(queue sync.Arc<workQueue<int>>, ended sync.Arc<sync.Counter>) {
+	queue.Get().waitEnd()
+	ended.Get().Add(1)
+}
+
+// countDown takes numbers and adds two of one less for each above 0,
+// and adds up how many it took.
+func countDown(queue sync.Arc<workQueue<int>>, taken sync.Arc<sync.Counter>) {
+	for {
+		n := queue.Get().wait() ?? return
+		taken.Get().Add(1)
+		found := if n > 0 { []int{n - 1, n - 1} } else { []int{} }
+		queue.Get().finish(mut found)
+	}
+}
+
+// Several tasks do every piece of work once, those found on the way
+// included, and all end.
+func TestWorkQueueTasks() {
+	queue := sync.NewArc(newWorkQueue<int>([]int{10}))
+	taken := sync.NewArc(sync.NewCounter(0))
+	group := task.NewGroup()
+	for i := 0; i < 4; i++ {
+		group.Add(spawn countDown(queue.Clone(), taken.Clone()))
+	}
+
+	expect.True(group.Wait().IsOk())
+	expect.Equal(ref taken.Get().Load(), ref 2047)
+}

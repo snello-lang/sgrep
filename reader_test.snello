@@ -1,0 +1,119 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package main
+
+import (
+	"expect"
+	"os"
+	"strings"
+	"testing"
+)
+
+// readBack returns what a reader gives for a file of the bytes given.
+func readBack(reader mut fileReader, data ref []byte) string {
+	dir := testing.TempDir()
+	path := dir.Join("in")
+	os.WriteFile(ref path, data, 0o644).Expect("the file is written")
+	reader.open(ref path, false).Expect("the file is read")
+	expect.True(reader.isEnded())
+	return string(reader.text())
+}
+
+// One reader reads files of every size whole: smaller than its buffer,
+// larger, large enough to be mapped, and small again.
+func TestFileReaderSizes() {
+	reader := newFileReader()
+	for _, size := range []int{0, 3, firstBuffer - 1, firstBuffer, firstBuffer + 1, 5 * firstBuffer, mappedFrom, 2} {
+		text := strings.Repeat("a", size).Expect("a text")
+		expect.True(readBack(mut reader, text.Bytes()) == text)
+		mapping := match ref reader.source {
+			mapped(_) => true,
+			_ => false,
+		}
+
+		expect.Equal(ref mapping, ref (size == mappedFrom))
+	}
+}
+
+// The mark of UTF-8 is not of the text, and UTF-16 is read as UTF-8 in
+// either order.
+func TestFileReaderMarks() {
+	reader := newFileReader()
+	expect.EqualText(ref readBack(mut reader, "\xEF\xBB\xBFé".Bytes()), ref "é")
+	expect.EqualText(ref readBack(mut reader, "\xFF\xFE\xE9\x00a\x00".Bytes()), ref "éa")
+	expect.EqualText(ref readBack(mut reader, "\xFE\xFF\x00\xE9\x00a".Bytes()), ref "éa")
+	expect.EqualText(ref readBack(mut reader, "\xFF".Bytes()), ref "\xFF")
+}
+
+// What is read as it comes is given in whole lines, and what is kept
+// stays at the start of the text.
+func TestFileReaderStreams() {
+	dir := testing.TempDir()
+	path := dir.Join("in")
+	line := strings.Repeat("x", firstBuffer-2).Expect("a text")
+	text := "ab\n" + line + "\n" + line + line + line + "\nend"
+	os.WriteString(ref path, ref text).Expect("the file is written")
+	reader := newFileReader()
+	reader.open(ref path, true).Expect("the first lines")
+	expect.EqualText(ref string(reader.text()), ref "ab\n")
+	whole := ""
+	for !reader.isEnded() {
+		read := string(reader.text())
+		kept := len(read) - 1
+		whole = whole + read[:kept]
+		reader.advance(kept).Expect("more lines")
+		expect.True(reader.text().HasPrefix("\n".Bytes()))
+	}
+
+	expect.True(whole+string(reader.text()) == text)
+}
+
+// UTF-8's mark is left out at the start of a stream alone: what starts a
+// later part is of the text, whatever it is.
+func TestFileReaderStreamsMark() {
+	dir := testing.TempDir()
+	path := dir.Join("in")
+	line := strings.Repeat("x", firstBuffer-len(utf8Mark)-1).Expect("a text")
+	os.WriteString(ref path, ref (utf8Mark + line + "\n" + utf8Mark + "a\n")).Expect("the file is written")
+	reader := newFileReader()
+	reader.open(ref path, true).Expect("the first lines")
+	expect.True(string(reader.text()) == line+"\n")
+	reader.advance(len(line) + 1).Expect("more lines")
+	expect.EqualText(ref string(reader.text()), ref (utf8Mark + "a\n"))
+	reader.advance(1).Expect("no more lines")
+	expect.EqualText(ref string(reader.text()), ref (utf8Mark[1:] + "a\n"))
+}
+
+// A stream's sample has the start of the line that is not whole.
+func TestFileReaderSample() {
+	dir := testing.TempDir()
+	path := dir.Join("in")
+	line := strings.Repeat("x", firstBuffer).Expect("a text")
+	os.WriteString(ref path, ref ("a\n" + line)).Expect("the file is written")
+	reader := newFileReader()
+	reader.open(ref path, true).Expect("the first lines")
+	expect.EqualText(ref string(reader.text()), ref "a\n")
+	expect.Len(reader.sample(), firstBuffer)
+	reader.open(ref path, false).Expect("the whole file")
+	expect.Len(reader.sample(), firstBuffer+2)
+}
+
+// A stream in UTF-16 is read to its end before it is read as UTF-8.
+func TestFileReaderStreamsMarked() {
+	dir := testing.TempDir()
+	path := dir.Join("in")
+	os.WriteFile(ref path, "\xFF\xFEa\x00\n\x00b\x00".Bytes(), 0o644).Expect("the file is written")
+	reader := newFileReader()
+	reader.open(ref path, true).Expect("the text")
+	expect.True(reader.isEnded())
+	expect.EqualText(ref string(reader.text()), ref "a\nb")
+}
+
+// A file that is not there is an error, and the reader reads on.
+func TestFileReaderMissing() {
+	reader := newFileReader()
+	expect.True(reader.open("/no/such/file", false).IsErr())
+	expect.EqualText(ref readBack(mut reader, "a".Bytes()), ref "a")
+}

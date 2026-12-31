@@ -1,0 +1,40 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package main
+
+import (
+	"expect"
+	"os"
+	"testing"
+)
+
+// The separator before the first file is left out, and what a task holds
+// is empty once written.
+func TestOutputWrite() {
+	dir := testing.TempDir()
+	path := dir.Join("out")
+	printed := newOutput(os.Create(ref path).Expect("a file"), "--\n")
+	held := []byte("--\na\n")
+	expect.True(printed.write(mut held))
+	expect.Empty(ref held)
+	expect.True(printed.write(mut held))
+	held = []byte("--\nb\n")
+	expect.True(printed.write(mut held))
+	expect.EqualText(ref os.ReadToString(ref path).Expect("the file"), ref "a\n--\nb\n")
+}
+
+// An output that cannot be written to says so once and takes no more.
+func TestOutputFailure() {
+	dir := testing.TempDir()
+	path := dir.Join("out")
+	os.WriteString(ref path, "").Expect("the file is written")
+	printed := newOutput(os.Open(ref path).Expect("a file open for reading"), "")
+	held := []byte("a")
+	expect.False(printed.write(mut held))
+	expect.True(printed.failure.IsSome())
+	held = []byte("b")
+	expect.False(printed.write(mut held))
+	expect.Empty(ref held)
+}

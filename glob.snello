@@ -1,0 +1,423 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package main
+
+import "fmt"
+
+// The bytes a glob gives a meaning.
+const escapeMark byte = '\\'
+const separator byte = '/'
+
+// The bits of a word of a byteSet.
+const setWordBits = 64
+
+// noPlace is a place not reached.
+const noPlace = -1
+
+// A byteClass is a class of bytes a set may name, [:digit:].
+struct byteClass {
+	name   string
+	ranges string // the first and the last byte of each range
+}
+
+// byteClasses are the classes there are.
+var byteClasses = [12]byteClass{
+	byteClass{name: "alnum", ranges: "09AZaz"},
+	byteClass{name: "alpha", ranges: "AZaz"},
+	byteClass{name: "blank", ranges: "\t\t  "},
+	byteClass{name: "cntrl", ranges: "\x00\x1F\x7F\x7F"},
+	byteClass{name: "digit", ranges: "09"},
+	byteClass{name: "graph", ranges: "!~"},
+	byteClass{name: "lower", ranges: "az"},
+	byteClass{name: "print", ranges: " ~"},
+	byteClass{name: "punct", ranges: "!/:@[`{~"},
+	byteClass{name: "space", ranges: "\t\r  "},
+	byteClass{name: "upper", ranges: "AZ"},
+	byteClass{name: "xdigit", ranges: "09AFaf"},
+}
+
+// A byteSet is a set of bytes, a bit each.
+struct byteSet impl Copy, Clone {
+	words [4]u64
+}
+
+// add puts the bytes from low to high in the set.
+func (s mut byteSet) add(low byte, high byte) {
+	for b := int(low); b <= int(high); b++ {
+		s.words[b/setWordBits] = s.words[b/setWordBits] | u64(1)<<u64(b%setWordBits)
+	}
+}
+
+// addClass puts the bytes of a named class in the set, and reports
+// whether there is one of that name.
+func (s mut byteSet) addClass(name ref string) bool {
+	for i := 0; i < len(byteClasses); i++ {
+		if byteClasses[i].name != name {
+			continue
+		}
+
+		ranges := ref byteClasses[i].ranges
+		for j := 0; j < len(ranges); j += 2 {
+			s.add(ranges[j], ranges[j+1])
+		}
+
+		return true
+	}
+
+	return false
+}
+
+// contains reports whether b is in the set.
+func (s ref byteSet) contains(b byte) bool {
+	return s.words[int(b)/setWordBits]>>u64(int(b)%setWordBits)&1 != 0
+}
+
+// A globPart is what one part of a glob matches.
+enum globPart {
+	one(byte)      // that byte
+	anyOne         // a byte that is not a separator
+	oneOf(byteSet) // a byte of the set
+	anyName        // any bytes but separators
+	anyPath        // any bytes
+	anyFolders     // nothing, or any bytes up to and with a separator
+}
+
+// A glob is a pattern of paths as .gitignore writes them: the bytes a
+// path starts with, the parts that take what comes next, and the bytes
+// it ends with. Most paths a glob does not match fail on one of the two
+// ends, which is quick to see.
+struct glob {
+	before string
+	parts  []globPart // none when a path is before and after alone
+	after  string
+}
+
+// matches reports whether the glob matches the whole of path.
+func (g ref glob) matches(path ref string) bool {
+	open := len(path) - len(g.before) - len(g.after)
+	if open < 0 || !path.HasSuffix(ref g.after) || !path.HasPrefix(ref g.before) {
+		return false
+	}
+
+	return match {
+		len(g.parts) == 0 => open == 0,
+		_ => g.matchesParts(path[len(g.before) : len(path)-len(g.after)]),
+	}
+}
+
+// reaches reports whether the glob may match a path that starts with
+// start, as far as the bytes it begins with say.
+func (g ref glob) reaches(start ref string) bool {
+	return start.HasPrefix(ref g.before) || g.before.HasPrefix(start)
+}
+
+// matchesParts reports whether the parts match the whole of path, what
+// is left of one without its two ends. It walks the two together, and
+// where they part goes back to the last part that takes any bytes and
+// gives it one byte more: to the last anyName, or when that may not go
+// on to the last part that crosses separators.
+func (g ref glob) matchesParts(path ref string) bool {
+	part := 0
+	at := 0
+	namePart := noPlace // the last anyName, and where it ends now
+	nameEnd := 0
+	pathPart := noPlace // the last anyPath or anyFolders, and where it ends now
+	pathEnd := 0
+	for {
+		if part == len(g.parts) && at == len(path) {
+			return true
+		}
+
+		if part < len(g.parts) {
+			match ref g.parts[part] {
+				anyName => {
+					namePart = part
+					nameEnd = at
+					part++
+					continue
+				},
+				anyPath | anyFolders => {
+					pathPart = part
+					pathEnd = at
+					namePart = noPlace
+					part++
+					continue
+				},
+				one(b) => {
+					if at < len(path) && path[at] == b {
+						part++
+						at++
+						continue
+					}
+				},
+				anyOne => {
+					if at < len(path) && path[at] != separator {
+						part++
+						at++
+						continue
+					}
+				},
+				oneOf(set) => {
+					if at < len(path) && set.contains(path[at]) {
+						part++
+						at++
+						continue
+					}
+				},
+			}
+		}
+
+		match {
+			namePart != noPlace && nameEnd < len(path) && path[nameEnd] != separator => {
+				nameEnd++
+				at = nameEnd
+				part = namePart + 1
+			},
+			pathPart != noPlace && pathEnd < len(path) => {
+				pathEnd = g.nextEnd(pathPart, path, pathEnd)
+				if pathEnd == noPlace {
+					return false
+				}
+
+				at = pathEnd
+				part = pathPart + 1
+				namePart = noPlace
+			},
+			_ => return false,
+		}
+	}
+}
+
+// nextEnd returns the next place past end where the part at part may
+// end: any for anyPath, and just after a separator for anyFolders, or
+// noPlace when there is none.
+func (g ref glob) nextEnd(part int, path ref string, end int) int {
+	return match ref g.parts[part] {
+		anyFolders => {
+			match path[end:].Index("/") {
+				Some(next) => end + next + 1,
+				None => noPlace,
+			}
+		},
+		_ => end + 1,
+	}
+}
+
+// newGlob reads a glob: ? is a byte that is not a separator, * any such
+// bytes, [a-z] and [!a-z] a byte of a set, which may name a class,
+// [[:digit:]_], a backslash the byte after it as it is, and ** as a
+// whole name any directories. It returns what is wrong with one that is
+// not well formed.
+func newGlob(pattern ref string) Result<glob, string> {
+	parts := []globPart{}
+	at := 0
+	for at < len(pattern) {
+		b := pattern[at]
+		match {
+			b == '*' => {
+				end := at
+				for end < len(pattern) && pattern[end] == '*' {
+					end++
+				}
+
+				starts := at == 0 || pattern[at-1] == separator
+				match {
+					end-at == 2 && starts && end < len(pattern) && pattern[end] == separator => {
+						parts.Push(anyFolders)
+						end++
+					},
+					end-at == 2 && starts && end == len(pattern) => parts.Push(anyPath),
+					_ => parts.Push(anyName),
+				}
+
+				at = end
+			},
+			b == '?' => {
+				parts.Push(anyOne)
+				at++
+			},
+			b == '[' => {
+				set, end := readSet(pattern, at)?
+				parts.Push(oneOf(set))
+				at = end
+			},
+			b == escapeMark => {
+				if at+1 == len(pattern) {
+					return Err(fmt.Sprintf("%s: a backslash with nothing after it", pattern))
+				}
+
+				parts.Push(one(pattern[at+1]))
+				at += 2
+			},
+			_ => {
+				parts.Push(one(b))
+				at++
+			},
+		}
+	}
+
+	after := takeEnd(mut parts)
+	parts.Reverse()
+	before := takeEnd(mut parts)
+	parts.Reverse()
+	return Ok(glob{before: string(before), parts: parts, after: string(reversed(after))})
+}
+
+// readSet reads the set of bytes that starts at at, and returns it with
+// the place past it. A set never holds a separator, and holds the first
+// byte of a range whose ends are the wrong way round.
+func readSet(pattern ref string, at int) Result<(byteSet, int), string> {
+	listed := byteSet{}
+	i := at + 1
+	negated := i < len(pattern) && (pattern[i] == '!' || pattern[i] == '^')
+	if negated {
+		i++
+	}
+
+	first := i
+	for i < len(pattern) && (pattern[i] != ']' || i == first) {
+		if name := className(pattern[i:]) {
+			if !listed.addClass(name) {
+				return Err(fmt.Sprintf("%s: no class is named %s", pattern, name))
+			}
+
+			i += len("[:") + len(name) + len(":]")
+			continue
+		}
+
+		if pattern[i] == escapeMark && i+1 < len(pattern) {
+			i++
+		}
+
+		low := pattern[i]
+		high := low
+		if i+2 < len(pattern) && pattern[i+1] == '-' && pattern[i+2] != ']' {
+			i += 2
+			if pattern[i] == escapeMark && i+1 < len(pattern) {
+				i++
+			}
+
+			high = pattern[i]
+		}
+
+		listed.add(low, low)
+		listed.add(low, high)
+		i++
+	}
+
+	if i >= len(pattern) {
+		return Err(fmt.Sprintf("%s: a [ with no ] after it", pattern))
+	}
+
+	set := byteSet{}
+	for b := 0; b < 256; b++ {
+		if listed.contains(byte(b)) != negated && byte(b) != separator {
+			set.add(byte(b), byte(b))
+		}
+	}
+
+	return Ok((set, i+1))
+}
+
+// className returns the name of the class that text starts with, digit
+// for [:digit:], or None when it starts with none.
+func className(text ref string) ref string? {
+	if !text.HasPrefix("[:") {
+		return None
+	}
+
+	end := text[2:].Index("]")?
+	return if end > 0 && text[2+end-1] == ':' { Some(text[2 : 2+end-1]) } else { None }
+}
+
+// takeEnd takes the parts at the end that match one byte each, and
+// returns the bytes, the last first.
+func takeEnd(parts mut []globPart) []byte {
+	text := []byte{}
+	for len(parts) > 0 {
+		match ref parts[len(parts)-1] {
+			one(b) => text.Push(b),
+			_ => break,
+		}
+
+		_ = parts.Pop()
+	}
+
+	return text
+}
+
+// reversed returns text from its last byte to its first.
+func reversed(text []byte) []byte {
+	text.Reverse()
+	return text
+}
+
+// withoutBraces returns the globs a glob with braces stands for, one for
+// each choice: a.{b,c} is a.b and a.c. Braces inside braces are chosen
+// from in turn. A { with no } is a byte as any other.
+func withoutBraces(pattern ref string) []string {
+	done := []string{}
+	pending := []string{pattern.Clone()}
+	for len(pending) > 0 {
+		current := pending.Pop() ?? break
+		open, close := outerBraces(ref current)
+		if close == noPlace {
+			done.Push(current)
+			continue
+		}
+
+		choices := []string{}
+		depth := 0
+		start := open + 1
+		for i := open + 1; i <= close; i++ {
+			b := current[i]
+			match {
+				b == escapeMark => i++,
+				b == '{' => depth++,
+				b == '}' && depth > 0 => depth--,
+				(b == ',' || b == '}') && depth == 0 => {
+					choices.Push(current[:open] + current[start:i] + current[close+1:])
+					start = i + 1
+				},
+				_ => {},
+			}
+		}
+
+		for i := len(choices) - 1; i >= 0; i-- {
+			pending.Push(choices[i].Clone())
+		}
+	}
+
+	return done
+}
+
+// outerBraces returns the places of the first { that has a } and of that
+// one, or noPlace for both.
+func outerBraces(pattern ref string) (int, int) {
+	open := noPlace
+	depth := 0
+	for i := 0; i < len(pattern); i++ {
+		b := pattern[i]
+		match {
+			b == escapeMark => i++,
+			b == '{' => {
+				if depth == 0 {
+					open = i
+				}
+
+				depth++
+			},
+			b == '}' && depth > 0 => {
+				depth--
+				if depth == 0 {
+					return (open, i)
+				}
+			},
+			_ => {},
+		}
+	}
+
+	return (noPlace, noPlace)
+}

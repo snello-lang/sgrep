@@ -1,0 +1,13 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package main
+
+// defaultTasks returns how many tasks search at once when --threads does
+// not say, for a number of cores. macOS lets one program open files one
+// at a time in part, so that past half the cores more tasks wait for
+// each other and the search takes longer, not less.
+func defaultTasks(cores int) int {
+	return max(cores/2, 1)
+}

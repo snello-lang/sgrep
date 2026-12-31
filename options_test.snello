@@ -1,0 +1,39 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package main
+
+import (
+	"cli"
+	"expect"
+)
+
+// optionsOf returns the options a command line gives.
+func optionsOf(line []string) options {
+	return cli.Parse<options>(ref line).Expect("a command line")
+}
+
+// Flags may stand after the operands, share a dash, and be given again
+// for one more of what they give.
+func TestOptionsParse() {
+	given := optionsOf([]string{"sgrep", "-inC2", "p", "a", "-g", "*.go", "-g", "!b", "-uu", "--sort", "path"})
+	expect.True(given.IgnoreCase)
+	expect.Equal(ref given.LineNumber, ref Some(true))
+	expect.Equal(ref given.Context, ref Some(2))
+	expect.EqualSlice(ref given.Glob, ref []string{"*.go", "!b"})
+	expect.Equal(ref given.Unrestricted, ref 2)
+	expect.True(given.Sort == Path)
+	expect.EqualSlice(ref given.Operands, ref []string{"p", "a"})
+}
+
+// What is on when nothing is said can be turned off.
+func TestOptionsDefaults() {
+	given := optionsOf([]string{"sgrep", "p"})
+	expect.True(given.Ignore && given.Color == Auto && given.Sort == AsFound)
+	expect.IsNone(given.LineNumber)
+	given = optionsOf([]string{"sgrep", "--no-ignore", "--no-line-number", "--no-heading", "p"})
+	expect.False(given.Ignore)
+	expect.Equal(ref given.LineNumber, ref Some(false))
+	expect.Equal(ref given.Heading, ref Some(false))
+}

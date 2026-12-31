@@ -1,0 +1,151 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package main
+
+import (
+	"io"
+	"os"
+	"strings"
+	"unicode"
+
+	"x/regexp"
+)
+
+// standardInput is the path that names it.
+const standardInput = "-"
+
+// patternsOf returns the patterns the options give, and where the paths
+// start among the operands.
+func patternsOf(given ref options) Result<([]string, int), string> {
+	patterns := given.Regexp.Clone()
+	for i := 0; i < len(given.File); i++ {
+		text := readPatterns(ref given.File[i])?
+		body := if text.HasSuffix("\n") { text[:len(text)-1] } else { ref text }
+		if len(text) == 0 {
+			continue
+		}
+
+		for _, line := range body.Split("\n") {
+			patterns.Push(line.TrimSuffix("\r").Clone())
+		}
+	}
+
+	if len(given.Regexp) > 0 || len(given.File) > 0 {
+		return Ok((patterns, 0))
+	}
+
+	if len(given.Operands) == 0 {
+		return Err("no pattern was given; sgrep --help says how it is used")
+	}
+
+	return Ok(([]string{given.Operands[0].Clone()}, 1))
+}
+
+// readPatterns returns the text of a file of patterns.
+func readPatterns(path ref string) Result<string, string> {
+	read := if path == standardInput {
+		input := os.Stdin()
+		io.ReadAll(mut input)
+	} else {
+		os.ReadFile(path)
+	}
+
+	return match read {
+		Ok(data) => Ok(string(data)),
+		Err(failure) => Err(failure.Error()),
+	}
+}
+
+// compilePatterns compiles the patterns to one that matches where any of
+// them does, or returns what is wrong with the first refused. No
+// patterns match nothing.
+func compilePatterns(patterns ref []string, given ref options) Result<regexp.Regexp, string> {
+	settings := regexp.Options{
+		Lines: true,
+		IgnoreCase: given.IgnoreCase || given.SmartCase && !holdsUpper(patterns, given.FixedStrings),
+		Words: given.WordRegexp && !given.LineRegexp,
+	}
+
+	joined := len(patterns) != 1 || given.LineRegexp
+	sources := []string{}
+	for i := 0; i < len(patterns); i++ {
+		if given.FixedStrings {
+			sources.Push(regexp.QuoteMeta(ref patterns[i]))
+			continue
+		}
+
+		if joined { // each alone first: a)(b is refused, and not made whole by what is put around it
+			_ = compilePattern(ref patterns[i], settings)?
+		}
+
+		sources.Push(patterns[i].Clone())
+	}
+
+	whole := match {
+		len(sources) == 0 => "[^\\x{0}-\\x{10FFFF}]",
+		joined => "(?:" + strings.Join(ref sources, ")|(?:") + ")",
+		_ => sources[0].Clone(),
+	}
+
+	if given.LineRegexp {
+		whole = "^(?:" + whole + ")$"
+	}
+
+	return compilePattern(ref whole, settings)
+}
+
+// compilePattern compiles one pattern, or returns what is wrong with it.
+func compilePattern(pattern ref string, settings regexp.Options) Result<regexp.Regexp, string> {
+	return match regexp.NewWith(pattern, settings) {
+		Ok(compiled) => Ok(compiled),
+		Err(refused) => Err(refused.Error()),
+	}
+}
+
+// An escapePlace is where in an escape a character of a pattern is.
+enum escapePlace {
+	outside
+	letter       // after the backslash
+	spelled(int) // in the name of a class or the digits of a character, that many characters of it left unless it is in braces
+	braced
+}
+
+// holdsUpper reports whether a pattern holds a letter in upper case that
+// it matches as it is, not one an escape is written with, \W or \pL.
+func holdsUpper(patterns ref []string, fixed bool) bool {
+	for i := 0; i < len(patterns); i++ {
+		place := outside
+		for _, r := range patterns[i] {
+			if place.isPlain() && unicode.IsUpper(r) {
+				return true
+			}
+
+			place = if fixed { outside } else { place.after(r) }
+		}
+	}
+
+	return false
+}
+
+// isPlain reports whether a character here stands for itself.
+func (e ref escapePlace) isPlain() bool {
+	return match e {
+		outside => true,
+		_ => false,
+	}
+}
+
+// after returns the place of the character that follows r, which is here.
+func (e ref escapePlace) after(r rune) escapePlace {
+	return match e {
+		outside => if r == '\\' { letter } else { outside },
+		letter if r == 'p' || r == 'P' => spelled(1),
+		letter if r == 'x' => spelled(2),
+		letter => outside,
+		spelled(_) if r == '{' => braced,
+		spelled(count) => if count > 1 { spelled(count - 1) } else { outside },
+		braced => if r == '}' { outside } else { braced },
+	}
+}

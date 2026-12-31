@@ -1,0 +1,50 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package main
+
+import "expect"
+
+// saidOf returns what rules say of a path, given with its name.
+func saidOf(set ref rules, path ref string, folder bool) verdict {
+	return set.judge(path, path[(path.LastIndex("/") ?? -1)+1:], folder)
+}
+
+// The last rule that matches decides, a name is matched at any depth, a
+// rule with a separator from the file's directory on, and one that ends
+// in a separator matches directories alone.
+func TestRulesJudge() {
+	set := readRules("# comment\n\n*.log\n!keep.log\n/top\nbuild/\ndocs/*.txt\n\\#name\n!\\!name\ntrail   \n[bad\r\n", 2, "")
+	left_ := []string{"./a.log", "./d/a.log", "./top", "./docs/a.txt", "./#name", "./d/trail"}
+	for i := 0; i < len(left_); i++ {
+		expect.True(saidOf(ref set, ref left_[i], false) == left)
+	}
+
+	unsaid_ := []string{"./a.txt", "./d/top", "./build", "./x/docs/a.txt", "./docs/d/a.txt", "./[bad"}
+	for i := 0; i < len(unsaid_); i++ {
+		expect.True(saidOf(ref set, ref unsaid_[i], false) == unsaid)
+	}
+
+	expect.True(saidOf(ref set, "./keep.log", false) == kept)
+	expect.True(saidOf(ref set, "./!name", false) == kept)
+	expect.True(saidOf(ref set, "./build", true) == left)
+	expect.True(saidOf(ref set, "./x/build", true) == left)
+}
+
+// Rules of a directory above the search's start see the directories
+// between.
+func TestRulesAbove() {
+	set := readRules("/src/gen\n", 1, "src")
+	expect.True(saidOf(ref set, "./gen", true) == left)
+	expect.True(saidOf(ref set, "./x/gen", true) == unsaid)
+}
+
+// The mark a file may start with is not of its first rule, and a space
+// at a rule's end is of it after a backslash that is not itself escaped.
+func TestReadRulesWritten() {
+	set := readRules(ref (utf8Mark + "*.log\nspace\\ \nslash\\\\ \n"), 0, "")
+	expect.True(saidOf(ref set, "a.log", false) == left)
+	expect.True(saidOf(ref set, "space ", false) == left)
+	expect.True(saidOf(ref set, "slash\\", false) == left)
+}

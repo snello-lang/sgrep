@@ -1,0 +1,104 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package main
+
+import (
+	"expect"
+	"os"
+	"testing"
+)
+
+// plant writes a file with the text given, and the directories it is in.
+func plant(dir ref testing.Dir, path ref string, text ref string) {
+	whole := dir.Join(path)
+	os.MkdirAll(whole[:whole.LastIndex("/") ?? 0], 0o755).Expect("the directory is made")
+	os.WriteString(ref whole, text).Expect("the file is written")
+}
+
+// Outside a repository .gitignore says nothing, in one it does, and a
+// repository in another starts anew.
+func TestLevelsInRepositories() {
+	dir := testing.TempDir()
+	plant(ref dir, ".gitignore", "a\n")
+	plant(ref dir, "r/.git/info/exclude", "b\n")
+	plant(ref dir, "r/.gitignore", "c\n")
+	plant(ref dir, "r/s/.git/x", "")
+	reader := ignoreReader{personal: "p\n"}
+	prefix := dir.Join("")
+	outside := reader.levelsAt(ref noLevels(), ref prefix, ref namesIn(ref prefix), len(prefix), "")
+	expect.True(outside.Get().judge(ref (prefix+"a"), "a", false) == unsaid)
+
+	inside := reader.levelsAt(ref outside, ref (prefix + "r/"), ref namesIn(ref (prefix + "r/")), len(prefix)+2, "")
+	for _, name := range []string{"b", "c", "p"} {
+		expect.True(inside.Get().judge(ref (prefix+"r/"+name), ref name, false) == left)
+	}
+
+	expect.True(inside.Get().judge(ref (prefix+"r/a"), "a", false) == unsaid)
+	nested := reader.levelsAt(ref inside, ref (prefix + "r/s/"), ref namesIn(ref (prefix + "r/s/")), len(prefix)+4, "")
+	expect.True(nested.Get().judge(ref (prefix+"r/s/c"), "c", false) == unsaid)
+	expect.True(nested.Get().judge(ref (prefix+"r/s/p"), "p", false) == left)
+}
+
+// A .ignore file decides before git's, and a deeper file before one
+// above it.
+func TestLevelsOrder() {
+	dir := testing.TempDir()
+	plant(ref dir, ".git/x", "")
+	plant(ref dir, ".gitignore", "a\nb\n")
+	plant(ref dir, ".ignore", "!a\nc\n")
+	plant(ref dir, "d/.gitignore", "!b\na\n")
+	reader := ignoreReader{personal: ""}
+	prefix := dir.Join("")
+	top := reader.levelsAt(ref noLevels(), ref prefix, ref namesIn(ref prefix), len(prefix), "")
+	below := reader.levelsAt(ref top, ref (prefix + "d/"), ref namesIn(ref (prefix + "d/")), len(prefix)+2, "")
+	expect.True(below.Get().judge(ref (prefix+"d/a"), "a", false) == kept)
+	expect.True(below.Get().judge(ref (prefix+"d/b"), "b", false) == kept)
+	expect.True(below.Get().judge(ref (prefix+"d/c"), "c", false) == left)
+	expect.True(top.Get().judge(ref (prefix+"b"), "b", false) == left)
+}
+
+// The rules of the directories above a search hold in it, and see the
+// path from where they are.
+func TestLevelsAbove() {
+	dir := testing.TempDir()
+	plant(ref dir, ".git/x", "")
+	plant(ref dir, ".gitignore", "/d/e/a\n/b\n*.log\n")
+	plant(ref dir, "d/e/f", "")
+	levels := ignoreReader{personal: ""}.levelsAbove(ref dir.Join("d/e"), 2)
+	expect.True(levels.Get().judge("./a", "a", false) == left)
+	expect.True(levels.Get().judge("./b", "b", false) == unsaid)
+	expect.True(levels.Get().judge("./x/y.log", "y.log", false) == left)
+}
+
+// The file git's settings name is found however the setting is written.
+func TestExcludesFile() {
+	expect.Equal(ref excludesFile("[core]\n\teditor = vi\n\texcludesFile = \"~/x y\"\n"), ref Some("~/x y"))
+	expect.Equal(ref excludesFile("[Core] excludesFile = x\n[diff]\n\texcludesFile = y\n"), ref Some("x"))
+	expect.IsNone(excludesFile("[core]\n\teditor = vi\n"))
+}
+
+// A setting is read as git reads it: quotes, backslashes and a comment
+// after it are not of it.
+func TestSettingValue() {
+	expect.EqualText(ref settingValue("~/ig # mine"), ref "~/ig")
+	expect.EqualText(ref settingValue("~/ig;mine"), ref "~/ig")
+	expect.EqualText(ref settingValue(`"~/a # b "`), ref "~/a # b ")
+	expect.EqualText(ref settingValue(`~/a\"b "c d"`), ref `~/a"b c d`)
+	expect.EqualText(ref settingValue(""), ref "")
+}
+
+// The user's own rules are read from the file git's settings name, and
+// otherwise from where git reads them.
+func TestReadPersonal() {
+	dir := testing.TempDir()
+	plant(ref dir, ".config/git/ignore", "usual\n")
+	plant(ref dir, "other/git/ignore", "other\n")
+	expect.EqualText(ref readPersonal(dir.Path(), ""), ref "usual\n")
+	expect.EqualText(ref readPersonal(dir.Path(), ref dir.Join("other")), ref "other\n")
+	plant(ref dir, "named", "named\n")
+	plant(ref dir, ".gitconfig", "[core]\n\texcludesfile = ~/named # mine\n")
+	expect.EqualText(ref readPersonal(dir.Path(), ref dir.Join("other")), ref "named\n")
+	expect.EqualText(ref readPersonal(ref dir.Join("none"), ""), ref "")
+}

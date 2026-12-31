@@ -1,0 +1,180 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package main
+
+import (
+	"io"
+	"os"
+	"sync"
+	"unicode/utf16"
+)
+
+// The size a file's buffer starts with, and the size of a file from
+// which it is mapped into memory and not read into the buffer.
+const firstBuffer = 65536
+const mappedFrom = 4 << 20
+
+// The marks a text's encoding may start with.
+const utf8Mark = "\xEF\xBB\xBF"
+const utf16LittleMark = "\xFF\xFE"
+const utf16BigMark = "\xFE\xFF"
+
+// A source is where the text of the file being searched is.
+enum source {
+	buffered(int)                   // in the reader's buffer, that many bytes
+	mapped(sync.Arc<os.MappedFile>) // in the system's own pages
+	decoded(string)                 // written again in UTF-8
+}
+
+// A fileReader reads one file after another, into one buffer that grows
+// to the largest. A file is read whole. What comes from a pipe or a
+// terminal is read as it comes, whole lines at a time, so that what is
+// found in it can be printed before it ends.
+struct fileReader {
+	buffer []byte
+	source source
+	mark   int      // the bytes of UTF-8's mark, at the start of a file alone, which are not of its text
+	stream os.File? // where more of the text may come from
+	held   int      // with a stream, the bytes in the buffer, some of them after the last whole line
+}
+
+// newFileReader returns a reader with nothing read.
+func newFileReader() fileReader {
+	return fileReader{buffer: make([]byte, firstBuffer), source: buffered(0), mark: 0, stream: None, held: 0}
+}
+
+// open reads a file, or with streams the first lines that come from it.
+func (r mut fileReader) open(path ref string, streams bool) Result<(), io.Error> {
+	r.source = buffered(0)
+	r.mark = 0
+	r.stream = None
+	if streams {
+		r.held = 0
+		r.stream = Some(if path == standardInput { os.Stdin() } else { os.Open(path)? })
+		r.fill()?
+		for markedOrder(ref r.buffer[:r.held]).IsSome() && !r.isEnded() {
+			r.fill()?
+		}
+	} else {
+		r.readWhole(os.Open(path)?, path)?
+	}
+
+	r.decode()
+	r.mark = if r.raw().HasPrefix(utf8Mark.Bytes()) { len(utf8Mark) } else { 0 }
+	return Ok(())
+}
+
+// readWhole reads the whole of an open file. A large one is mapped into
+// memory, which copies nothing.
+func (r mut fileReader) readWhole(file os.File, path ref string) Result<(), io.Error> {
+	size := 0
+	for {
+		count := file.Read(mut r.buffer[size:])?
+		if count == 0 {
+			break
+		}
+
+		size += count
+		if size < len(r.buffer) {
+			continue
+		}
+
+		left := int(file.Stat()?.Size())
+		if left >= mappedFrom {
+			r.source = mapped(sync.NewArc(os.MapFile(path)?))
+			return Ok(())
+		}
+
+		r.grow(max(left+1, 2*size))
+	}
+
+	r.source = buffered(size)
+	return Ok(())
+}
+
+// fill reads from the stream until the buffer holds one more whole line,
+// or the stream has ended.
+func (r mut fileReader) fill() Result<(), io.Error> {
+	for {
+		if r.held == len(r.buffer) {
+			r.grow(2 * r.held)
+		}
+
+		file := mut r.stream ?? return Ok(())
+		count := file.Read(mut r.buffer[r.held:])?
+		if count == 0 {
+			r.stream = None
+			r.source = buffered(r.held)
+			return Ok(())
+		}
+
+		before := r.held
+		r.held += count
+		if last := r.buffer[before:r.held].FindLast("\n".Bytes()) {
+			r.source = buffered(before + last + 1)
+			return Ok(())
+		}
+	}
+}
+
+// advance lets go of the text before the place kept, and reads more
+// lines after it. Kept is then the start of the text.
+func (r mut fileReader) advance(kept int) Result<(), io.Error> {
+	from := r.mark + kept
+	r.mark = 0
+	r.buffer.CopyWithin(from, r.held)
+	r.held -= from
+	return r.fill()
+}
+
+// isEnded reports whether the text has all been read.
+func (r ref fileReader) isEnded() bool {
+	return r.stream.IsNone()
+}
+
+// grow makes the buffer size bytes long and keeps what it holds.
+func (r mut fileReader) grow(size int) {
+	larger := make([]byte, size)
+	_ = larger.Copy(ref r.buffer)
+	r.buffer = larger
+}
+
+// decode writes a text in UTF-16, which starts with its mark, again in
+// UTF-8.
+func (r mut fileReader) decode() {
+	order := markedOrder(r.raw()) ?? return
+	text := utf16.DecodeBytes(ref r.raw()[len(utf16LittleMark):], order)
+	r.source = decoded(text)
+}
+
+// raw returns the bytes read, of a stream those of whole lines.
+func (r ref fileReader) raw() ref []byte {
+	return match ref r.source {
+		buffered(size) => ref r.buffer[:size],
+		mapped(pages) => pages.Get().Bytes(),
+		decoded(text) => text.Bytes(),
+	}
+}
+
+// text returns the text read, without the mark of UTF-8.
+func (r ref fileReader) text() ref []byte {
+	return ref r.raw()[r.mark:]
+}
+
+// sample returns what is known of the text, with the start of a line of
+// which a stream has not given the rest.
+func (r ref fileReader) sample() ref []byte {
+	return if r.isEnded() { r.raw() } else { ref r.buffer[:r.held] }
+}
+
+// markedOrder returns the order of the bytes of a text in UTF-16, by the
+// mark it starts with, or None for any other text.
+func markedOrder(raw ref []byte) utf16.Order? {
+	return match {
+		raw.HasPrefix(utf16LittleMark.Bytes()) => Some(utf16.LittleEndian),
+		raw.HasPrefix(utf16BigMark.Bytes()) => Some(utf16.BigEndian),
+		_ => None,
+	}
+}

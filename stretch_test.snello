@@ -1,0 +1,91 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package main
+
+import (
+	"expect"
+	"os"
+	"strconv"
+	"testing"
+)
+
+// plantLarge writes a file of several stretches, a line in a hundred of
+// which matches, and returns its path.
+func plantLarge(dir ref testing.Dir) string {
+	text := []byte{}
+	text.Extend(ref utf8Mark.Bytes())
+	for line := 0; len(text) < 3*stretchBytes; line++ {
+		text.Extend(ref if line%100 == 0 { "a needle, and a needle in line ".Bytes() } else { "a line of nothing, number ".Bytes() })
+		strconv.AppendInt(mut text, line, 10)
+		text.Push(lineBreak)
+	}
+
+	plant(dir, "large", ref string(text))
+	return dir.Join("large")
+}
+
+// A large file is printed the same by one task and by several, for every
+// report and layout, and the mark it starts with is of no line.
+func TestSearchStretches() {
+	dir := testing.TempDir()
+	path := plantLarge(ref dir)
+	cases := [][]string{
+		{"-n", "needle"},
+		{"-c", "needle"},
+		{"--count-matches", "needle"},
+		{"-l", "needle"},
+		{"-v", "-c", "needle"},
+		{"-o", "--column", "needle"},
+		{"--json", "needle"},
+		{"--heading", "-H", "-n", "needle"},
+		{"-C1", "-n", "needle"},
+		{"-m", "3", "needle"},
+		{"--files-without-match", "needle"},
+		{"-q", "needle"},
+		{"-c", `\Aa line`},
+		{"-n", `\Aa needle.*00\z`},
+		{"-c", "-H", "--heading", "needle"},
+		{"-v", "-o", "needle"},
+		{"-v", "-o", "-H", "--heading", "needle"},
+		{"-o", "q*"},
+	}
+
+	for i := 0; i < len(cases); i++ {
+		several := []string{"-j", "5"}
+		one := []string{"-j", "1"}
+		several.Extend(ref cases[i])
+		several.Push(path.Clone())
+		one.Extend(ref cases[i])
+		one.Push(path.Clone())
+		want, wanted := ran(ref one)
+		got, status := ran(ref several)
+		expect.True(got == want)
+		expect.Equal(ref status, ref wanted)
+	}
+}
+
+// A large file searched alone is written a stretch at a time, and no
+// more of its stretches are searched once the search is stopped.
+func TestStretchesWritten() {
+	dir := testing.TempDir()
+	path := plantLarge(ref dir)
+	arguments := []string{"-j", "2", "needle", path.Clone()}
+	want, _ := searchedAs(ref arguments, ref path, false)
+	for _, stopped := range []bool{false, true} {
+		out := dir.Join("printed")
+		whole := searchWith(ref arguments, os.Create(ref out).Expect("a file"))
+		if stopped {
+			whole.queue.stop()
+		}
+
+		searcher := newFileSearcher(ref whole.plan)
+		expect.True(searcher.search(ref whole, ref path, true, false).Expect("the file is searched"))
+		expect.True(searcher.claims)
+		expect.Empty(ref searcher.out)
+		got := os.ReadToString(ref out).Expect("what was printed")
+		expect.True(want.HasPrefix(ref got))
+		expect.Equal(ref (len(got) < len(want)), ref stopped)
+	}
+}

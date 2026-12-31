@@ -1,0 +1,72 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package main
+
+import "cli"
+
+// A colorChoice says when what is printed has colors.
+enum colorChoice impl Copy, Clone, Eq {
+	Auto
+	Always
+	Never
+}
+
+// An order says in what order files are printed.
+enum order impl Copy, Clone, Eq {
+	AsFound @cli.Name("none")
+	Path
+}
+
+// options are sgrep's command line.
+struct options @cli.Help("Search files for the lines that match a pattern.") {
+	// The patterns.
+	Regexp       []string @cli.Short('e') @cli.Help("a pattern to search for; may be given again, and then every operand is a path")
+	File         []string @cli.Short('f') @cli.Help("a file with a pattern on each line; - is standard input")
+	FixedStrings bool     @cli.Short('F') @cli.Help("take the patterns as text, not as regular expressions")
+	IgnoreCase   bool     @cli.Short('i') @cli.Help("let a letter match its other case")
+	SmartCase    bool     @cli.Short('S') @cli.Help("as --ignore-case, when the patterns hold no letter in upper case")
+	WordRegexp   bool     @cli.Short('w') @cli.Help("match only what is not part of a longer word")
+	LineRegexp   bool     @cli.Short('x') @cli.Help("match only whole lines")
+	InvertMatch  bool     @cli.Short('v') @cli.Help("find the lines that do not match")
+
+	// What is printed.
+	LineNumber        bool?       @cli.Short('n') @cli.Help("print the number of each line; the default on a terminal")
+	Column            bool        @cli.Help("print the column of each line's first match, from 1, in bytes")
+	Count             bool        @cli.Short('c') @cli.Help("print the number of lines found in each file")
+	CountMatches      bool        @cli.Help("print the number of matches in each file")
+	FilesWithMatches  bool        @cli.Short('l') @cli.Help("print the files that hold a match, and nothing of them")
+	FilesWithoutMatch bool        @cli.Help("print the files that hold no match")
+	OnlyMatching      bool        @cli.Short('o') @cli.Help("print each match alone, on a line of its own")
+	Quiet             bool        @cli.Short('q') @cli.Help("print nothing, and end at the first match")
+	MaxCount          int?        @cli.Short('m') @cli.Help("the most lines to find in each file")
+	AfterContext      int?        @cli.Short('A') @cli.Help("the lines to print after each one found")
+	BeforeContext     int?        @cli.Short('B') @cli.Help("the lines to print before each one found")
+	Context           int?        @cli.Short('C') @cli.Help("the lines to print before and after each one found")
+	Color             colorChoice @cli.Help("when to print in colors")
+	Heading           bool?       @cli.Help("print a file's name once, above its lines; the default on a terminal")
+	WithFilename      bool?       @cli.Short('H') @cli.Help("print the file's name with each line; the default for more than one file")
+	NoFilename        bool        @cli.Short('I') @cli.Help("print no file's name with its lines")
+	Null              bool        @cli.Short('0') @cli.Help("print a zero byte after each file's name")
+	JSON              bool        @cli.Name("json") @cli.Help("print what is found as events, one JSON object a line")
+
+	// The files.
+	Glob         []string        @cli.Short('g') @cli.Help("search only files that match a glob, or with a ! before it none that do; the last that matches decides")
+	Type         []string        @cli.Short('t') @cli.Help("search only files of a type")
+	TypeNot      []string        @cli.Short('T') @cli.Help("search no file of a type")
+	TypeList     bool            @cli.Help("print the types and their globs")
+	Files        bool            @cli.Help("print the files that would be searched, and search none")
+	Hidden       bool            @cli.Short('.') @cli.Help("search hidden files and directories")
+	Ignore       bool     = true @cli.Help("leave out what .gitignore and .ignore files say")
+	Unrestricted int             @cli.Short('u') @cli.Count @cli.Help("search more: once as --no-ignore, twice --hidden too, three times --binary too")
+	Text         bool            @cli.Short('a') @cli.Help("search binary files as text")
+	Binary       bool            @cli.Help("search the binary files found in directories too, and say of one only that it matches")
+	Follow       bool            @cli.Short('L') @cli.Help("follow symbolic links")
+	MaxDepth     int?            @cli.Short('d') @cli.Help("the most directories to go down, 0 for the files given alone")
+	Sort         order           @cli.Help("the order files are printed in, which one task then searches")
+	Threads      int?            @cli.Short('j') @cli.Help("the tasks that search at once; as many as is fastest when not given")
+	Version      bool            @cli.Short('V') @cli.Help("print the version")
+
+	Operands []string @cli.Positional @cli.Name("PATTERN PATH") @cli.Help("the pattern, unless -e or -f gives it, then the files and directories to search; the current directory when none is given")
+}

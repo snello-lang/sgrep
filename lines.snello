@@ -1,0 +1,149 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package main
+
+import "x/regexp"
+
+// lineBreak ends a line.
+const lineBreak byte = '\n'
+
+// A found is a line of a text: where it starts, where it ends, without
+// its line break, and, when it is a line that matches, its first match.
+struct found impl Copy, Clone {
+	start int
+	end   int
+	first regexp.Span
+}
+
+// A lineFinder finds the lines of a text that match, or with inverted
+// those that do not, from the first to the last. It searches the text as
+// a whole and looks for a line's ends only where a match is.
+struct lineFinder {
+	searcher regexp.Searcher
+	inverted bool
+	at       int             // where the next line to look at starts
+	gapEnd   int             // inverted: the lines from at up to here do not match
+	resume   int             // inverted: where the first line after the one that ended the gap starts
+}
+
+// newLineFinder returns a finder with the searcher given.
+func newLineFinder(searcher regexp.Searcher, inverted bool) lineFinder {
+	return lineFinder{searcher: searcher, inverted: inverted}
+}
+
+// reset makes the finder start at the start of a text.
+func (f mut lineFinder) reset() {
+	f.at = 0
+	f.gapEnd = 0
+	f.resume = 0
+}
+
+// moveBack makes the finder, which has found all there is in a text, go
+// on in one that starts by bytes later.
+func (f mut lineFinder) moveBack(by int) {
+	f.at = max(f.at-by, 0)
+	f.gapEnd = f.at
+	f.resume = f.at
+}
+
+// next returns the next line found in text, or None when no line is
+// left.
+func (f mut lineFinder) next(text ref []byte) found? {
+	if !f.inverted {
+		line := f.nextMatching(text, f.at)?
+		f.at = line.end + 1
+		return Some(line)
+	}
+
+	for f.at >= f.gapEnd {
+		f.at = f.resume
+		if f.at >= len(text) {
+			return None
+		}
+
+		match f.nextMatching(text, f.at) {
+			Some(line) => {
+				f.gapEnd = line.start
+				f.resume = line.end + 1
+			},
+			None => {
+				f.gapEnd = len(text)
+				f.resume = len(text)
+			},
+		}
+	}
+
+	start := f.at
+	end := lineEnd(text, start)
+	f.at = end + 1
+	return Some(found{start: start, end: end, first: regexp.Span{Start: start, End: start}})
+}
+
+// nextMatching returns the first line from the one that starts at from
+// that holds a match. The end of a text after its last line break is not
+// a line.
+func (f mut lineFinder) nextMatching(text ref []byte, from int) found? {
+	if from >= len(text) {
+		return None
+	}
+
+	span := f.searcher.FindBytes(text, from)?
+	if span.Start == len(text) && text[len(text)-1] == lineBreak {
+		return None
+	}
+
+	return Some(found{start: lineStart(text, span.Start, from), end: lineEnd(text, span.End), first: span})
+}
+
+// nextInLine returns the match after last in its line, or None when the
+// line holds no other. An empty match next to the last one is passed
+// over.
+func (f mut lineFinder) nextInLine(text ref []byte, line found, last regexp.Span) regexp.Span? {
+	from := last.End
+	for from <= line.end {
+		span := f.searcher.FindBytes(text, from)?
+		if span.Start > line.end {
+			return None
+		}
+
+		if span.End > last.End || span.Start > last.End {
+			return Some(span)
+		}
+
+		from = nextRune(text, from)
+	}
+
+	return None
+}
+
+// lineStart returns where the line that holds at starts, no earlier than
+// from.
+func lineStart(text ref []byte, at int, from int) int {
+	start := at
+	for start > from && text[start-1] != lineBreak {
+		start--
+	}
+
+	return start
+}
+
+// lineEnd returns where the line that holds at ends: the place of its
+// line break, or the text's end.
+func lineEnd(text ref []byte, at int) int {
+	return match text[at:].Index(ref lineBreak) {
+		Some(after) => at + after,
+		None => len(text),
+	}
+}
+
+// nextRune returns the place after the character at at.
+func nextRune(text ref []byte, at int) int {
+	next := at + 1
+	for next < len(text) && text[next]&0xC0 == 0x80 {
+		next++
+	}
+
+	return next
+}

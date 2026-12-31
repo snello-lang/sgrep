@@ -1,0 +1,13 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package main
+
+import "expect"
+
+// Half the cores search, and never fewer than one.
+func TestDefaultTasks() {
+	expect.Equal(ref defaultTasks(8), ref 4)
+	expect.Equal(ref defaultTasks(1), ref 1)
+}
