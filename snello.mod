@@ -2,6 +2,6 @@
 // one package at the module's root.
 module sgrep
 
-snello 0.1.0
+snello 0.1.1
 
-require x ../x
+require x https://github.com/snello-lang/x 0.1.1
