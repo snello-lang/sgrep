@@ -55,7 +55,7 @@ Apple M1, 8 cores, macOS:
 
 ## Build from source
 
-With [Snello](https://github.com/snello-lang/snello#install) 0.1.0 or later, on the same systems:
+With [Snello](https://github.com/snello-lang/snello#install) 0.1.1 or later, on the same systems:
 
 ```sh
 git clone https://github.com/snello-lang/sgrep
