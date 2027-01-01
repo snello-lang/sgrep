@@ -54,6 +54,10 @@ jobs:
           echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
       - name: snello version
         run: snello version
+      - name: Clone x's main
+        # snello.mod takes x from the directory beside this one until a
+        # release of x holds what sgrep needs. This step goes then.
+        run: git clone --quiet --depth 1 --branch main https://github.com/snello-lang/x ../x
       - name: make check
         run: make check
       - name: make test
